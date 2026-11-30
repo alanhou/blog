@@ -11,6 +11,7 @@ schema: z.object({
   title: bilingualText,
   description: bilingualText.optional(),
   date: z.date(),
+  paperDate: z.date().optional(),
   tags: z.array(z.string()).optional(),
   image: z.string().optional(),
   series: z.string().optional(),

@@ -429,6 +429,33 @@ class PatchFrontmatterTests(unittest.TestCase):
 
         self.assertTrue(fetch_arxiv.frontmatter_is_valid(patched))
 
+    def test_publication_timestamp_does_not_backdate_to_the_paper(self):
+        patched = fetch_arxiv.patch_publication_dates(
+            self.MDX, "2026-11-30T01:16:50+08:00", "2026-08-21"
+        )
+        self.assertIn("date: 2026-11-30T01:16:50+08:00\npaperDate: 2026-08-21\n", patched)
+        self.assertEqual(self.MDX.split("---", 2)[2], patched.split("---", 2)[2])
+        self.assertTrue(fetch_arxiv.frontmatter_is_valid(patched))
+
+    def test_publication_dates_replace_existing_paper_date_and_survive_sanitizing(self):
+        original = self.MDX.replace("date: 2026-08-21\n", "date: 2026-08-21\npaperDate: 1999-01-01\n", 1)
+        patched = fetch_arxiv.patch_publication_dates(original, "2026-11-30T07:04:16+08:00", "2026-11-26")
+        clean = fetch_arxiv.sanitize_mdx(patched)
+        self.assertIn("date: 2026-11-30T07:04:16+08:00", clean)
+        self.assertEqual(1, clean.count("paperDate:"))
+        self.assertIn("paperDate: 2026-11-26", clean)
+        self.assertNotIn("1999-01-01", clean)
+
+    def test_missing_source_date_does_not_keep_a_generated_paper_date(self):
+        original = self.MDX.replace("date: 2026-08-21\n", "date: 2026-08-21\npaperDate: 1999-01-01\n", 1)
+        patched = fetch_arxiv.patch_publication_dates(original, "2026-11-30T07:04:16+08:00")
+        self.assertNotIn("paperDate:", patched)
+        self.assertIn("date: this line is body text", patched)
+
+    def test_publication_dates_require_frontmatter_and_leave_body_dates_alone(self):
+        with self.assertRaises(ValueError):
+            fetch_arxiv.patch_publication_dates("Body text\ndate: 2026-08-21", "2026-11-30")
+
 
 class CallLlmTests(unittest.TestCase):
     """The endpoint sits behind a gateway that drops silent connections, so

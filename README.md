@@ -34,6 +34,8 @@ A local Codex automation checks for AI/ML research papers every 6 hours from thi
 4. **Visualize** — Generates suitable covers and, when useful and available, Manim-based diagrams or animations
 5. **Validate and publish** — Checks generated MDX and the site build locally, commits only the run's articles and assets, and pushes to GitHub to trigger deployment
 
+Article `date` is its publication timestamp, which controls the homepage, blog ordering, and RSS publication date. Store the source paper's date separately as optional `paperDate`; both dates appear on the article. Display dates in Asia/Shanghai so overnight publications retain the same calendar date locally and in the deployment build. Articles added by the local paper automation since November 19, 2026 use their first Git commit timestamps for the publication history; older archive dates remain unchanged.
+
 The paper analysis prompt adapts `alanhou-paper`, derived from [ljg-paper](https://github.com/lijigang/ljg-skills/tree/master/skills/ljg-paper) by [@lijigang](https://github.com/lijigang). It keeps the local skill's accessible narrative while requiring source-backed claims, labeled illustrative examples, and explicit limits. See [the comparison and selected improvements](docs/PAPER_WORKFLOW_REVIEW.md). Articles use Problem / Explanation / Core Concepts / Insight / Critical Reading / What You Can Use, with the local skill's six Chinese section names. Text extraction does not inspect figures; any excerpting is disclosed. If neither original format is readable, the paper is retried rather than analyzed from the abstract alone.
 
 ### Social Cover Generation

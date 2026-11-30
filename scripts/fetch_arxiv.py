@@ -656,7 +656,7 @@ def _yaml_double_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
-_FM_TOP_KEYS = ("title", "description", "date", "tags", "image", "series", "seriesOrder")
+_FM_TOP_KEYS = ("title", "description", "date", "paperDate", "tags", "image", "series", "seriesOrder")
 _FM_BODY_MARKERS = (":::", "![", "# ", "## ")
 
 
@@ -689,8 +689,8 @@ def _parse_frontmatter_fields(fm_lines):
             key, val = top.group(1), top.group(2)
             if key in ("title", "description"):
                 parent = key
-            elif key == "date":
-                fields["date"] = val.strip().strip("\"'")
+            elif key in ("date", "paperDate"):
+                fields[key] = val.strip().strip("\"'")
             elif key == "tags":
                 fields["tags"] = val.strip()
             elif key == "image":
@@ -722,6 +722,8 @@ def _render_frontmatter(f):
     out.append("  en: " + _yaml_double_quote(f.get("desc_en", "")))
     out.append("  zh: " + _yaml_double_quote(f.get("desc_zh", "")))
     out.append("date: " + f.get("date", ""))
+    if f.get("paperDate"):
+        out.append("paperDate: " + f["paperDate"])
     out.append("tags: " + f.get("tags", "[]"))
     out.append("image: " + _yaml_double_quote(f.get("image", ARXIV_IMAGE)))
     out.append("---")
@@ -1052,6 +1054,19 @@ def patch_frontmatter_date(mdx: str, date: str) -> str:
     )
 
 
+def patch_publication_dates(mdx: str, published_at: str, paper_date: str | None = None) -> str:
+    """Stamp the article's publication time separately from its source paper date."""
+    match = re.match(r"^(---\n)(.*?)(\n---)(?=\n|$)", mdx, re.DOTALL)
+    if not match or not re.search(r"^date:", match.group(2), re.MULTILINE):
+        raise ValueError("Article frontmatter must contain a date field")
+    frontmatter = re.sub(r"^paperDate:[^\n]*(?:\n|$)", "", match.group(2), flags=re.MULTILINE)
+    dates = f"date: {published_at}"
+    if paper_date:
+        dates += f"\npaperDate: {paper_date}"
+    frontmatter = re.sub(r"^date:[^\n]*$", lambda _: dates, frontmatter, count=1, flags=re.MULTILINE)
+    return match.group(1) + frontmatter + match.group(3) + mdx[match.end():]
+
+
 def insert_after_frontmatter(mdx: str, content: str) -> str:
     """Insert content after the closing --- of frontmatter."""
     parts = mdx.split("---", 2)
@@ -1144,12 +1159,6 @@ def main():
 
         content = sanitize_mdx(content)
 
-        # The prompt hands the LLM today's date, which is wrong for a backfilled
-        # paper: the archive would show weeks of posts as if they were all
-        # written on the day the backfill ran. Stamp the announce day instead.
-        if paper.get("announced"):
-            content = patch_frontmatter_date(content, paper["announced"])
-
         # Generate visuals (never blocks text post)
         try:
             print(f"  Generating visuals for: {paper['title']}...")
@@ -1177,6 +1186,13 @@ def main():
             print(f"  Skipping {filename}: frontmatter still invalid after sanitize")
             continue
 
+        # Backfilled papers still produce new articles today. Preserve the
+        # source date separately so the homepage and feed reflect publication.
+        content = patch_publication_dates(
+            content,
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            str(paper.get("published") or paper.get("announced") or "")[:10] or None,
+        )
         filepath.write_text(content + "\n")
         written += 1
         print(f"Wrote {filepath}")

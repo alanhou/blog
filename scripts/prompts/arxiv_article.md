@@ -34,7 +34,7 @@ Reading limits: $source_scope
 $paper_text
 --- END ORIGINAL PAPER DATA ---
 
-Return ONLY a complete bilingual MDX file, starting directly with the YAML delimiter. Use this blog schema, not the skill's personal note schema. Replace every bracketed instruction with actual supported content.
+Return ONLY a complete bilingual MDX file, starting directly with the YAML delimiter. Use this blog schema, not the skill's personal note schema. Replace every bracketed instruction with actual supported content. The date field is the blog article's publication date, never the paper's submission or announcement date. The pipeline stamps the exact publication timestamp and records the original paper date separately as paperDate.
 
 ---
 title:

@@ -21,6 +21,8 @@ PAPER = {
     "authors": ["Example Author"],
     "categories": ["cs.AI"],
     "summary": "Abstract overview.",
+    "published": "2026-11-18T12:00:00Z",
+    "announced": "2026-11-19",
 }
 SOURCE = {
     "url": "https://arxiv.org/html/2611.12345",
@@ -108,7 +110,8 @@ class CursorRetryTests(unittest.TestCase):
                 fetch_arxiv.main()
             except SystemExit as exc:
                 error = exc.code
-            return start, save.call_args, error, len(list(Path(tmp).glob("*.mdx")))
+            self.written_articles = [p.read_text() for p in Path(tmp).glob("*.mdx")]
+            return start, save.call_args, error, len(self.written_articles)
 
     def test_partial_failure_keeps_day_for_retry_and_writes_successful_article(self):
         start, saved, error, written = self.run_pipeline([ARTICLE, PaperSourceUnavailable("No source")])
@@ -127,6 +130,15 @@ class CursorRetryTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(1, written)
         self.assertEqual(start + timedelta(days=1), saved.args[0])
+
+    def test_success_stamps_current_publication_time_separately_from_source_date(self):
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        self.run_pipeline([ARTICLE])
+        after = datetime.now(timezone.utc)
+        data = fetch_arxiv.yaml.safe_load(self.written_articles[0].split("---", 2)[1])
+        self.assertGreaterEqual(data["date"], before)
+        self.assertLessEqual(data["date"], after)
+        self.assertEqual("2026-11-18", data["paperDate"].isoformat())
 
     def test_empty_window_advances_to_avoid_stalling_on_weekend(self):
         start, saved, error, written = self.run_pipeline([])
