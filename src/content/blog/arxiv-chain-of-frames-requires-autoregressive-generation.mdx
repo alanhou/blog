@@ -1,0 +1,257 @@
+---
+title:
+  en: "Chain of Frames Requires Autoregressive Video Generation"
+  zh: "视频做推理，得一帧接一帧算"
+description:
+  en: "Fine-tuning LingBot-Video 1.3B and Wan2.2 5B on Conway's Game of Life and ten logic puzzles shows joint full-clip denoising collapses on long derivations (2.6%–3.5% at 10 generations, even with 100 denoising steps), while frame-by-frame autoregressive generation stays above 97% and leads by +13.9 points on the longest puzzles. Frame edits and shuffling prove joint models do not compute steps in order."
+  zh: "在康威生命游戏和十种逻辑谜题上微调LingBot-Video 1.3B与Wan2.2 5B后，整段联合去噪在长推演上迅速崩盘（10代生命游戏仅2.6%—3.5%，加到100去噪步也无济于事），而逐帧自回归生成保持97%以上，并在最长谜题上领先13.9个百分点。帧编辑与打乱中间帧实验证明，联合生成并未按顺序逐步推导。"
+date: 2026-12-03T02:07:00+08:00
+paperDate: 2026-11-30
+tags: ["arxiv", "ai", "cs.CV", "cs.AI", "video-generation", "visual-reasoning", "autoregressive", "diffusion"]
+image: "/arxiv-visuals/arxiv-chain-of-frames-requires-autoregressive-generation.png"
+---
+
+:::en
+**Paper**: [2612.00090](https://arxiv.org/abs/2612.00090) — Chain of Frames Requires Autoregressive Generation
+**Authors**: Pablo Acuaviva, Sebastian Stapf, Aram Davtyan, Paolo Favaro
+**Categories**: cs.CV, cs.AI
+**Reading scope**: Original arXiv HTML, main Sections 1–6 and Appendices A–J without text excerpting; Figures 1, 3, and 5 visually inspected, with Figures 1 and 5 reproduced below; remaining figures read via captions and tables. This is a source-based reading, without independent peer review, a code/data audit, or experiment reproduction.
+
+## The Problem
+
+Look at the Akari light-bulb puzzle in Figure 1: Frame 0 shows the starting grid, each next frame applies one deduction step—placing a bulb or marking cells that cannot hold one—and Frame 11 arrives at the finished board. Because a video unfolds across time, researchers increasingly treat a video generator's output frames as a visual **chain of frames**, analogous to a language model's chain of thought.
+
+There is a crucial structural difference hiding behind that analogy. A language model writes its chain of thought one token at a time, conditioning every new step on clean earlier tokens. Most video diffusion and flow-matching models instead use **joint denoising**: they update *all* frames of the clip together at every denoising step, with no frame finished until the very last step. Some prior work noticed candidate solutions sharpening over denoising steps and interpreted that process as stepwise reasoning across denoising iterations. Yet a diffusion model's clean estimate approximates a posterior mean—a blurry superposition of plausible answers that sharpens like annealing as noise falls—which does not by itself prove that step `t` actually computes a rule from step `t-1`.
+
+This paper asks a clean, testable question: **can joint video denoising actually perform multi-step visual reasoning as solutions grow longer, or does a true chain of frames require autoregressive generation?** To test it without noisy human or VLM judges, the authors build a checkable dataset of `3.32` million puzzle solution videos (`50` puzzle games plus `328` Sudoku rule-variant families) and run a head-to-head controlled comparison of **direct** (final-frame only), **joint**, and **autoregressive (AR)** fine-tuning on identical backbones (`LingBot-Video 1.3B` and `Wan2.2-TI2V-5B`) across Conway's Game of Life and ten logic puzzles.
+
+## The Explanation
+
+### Why joint training does not teach step-by-step chaining
+
+The authors' theoretical diagnosis (Section 3.2 and Appendix A, Propositions 1–3) explains the gap before a single video is generated. Under rectified-flow training, predicting the velocity at any noise level `s` is mathematically equivalent to training the network's clean-video estimate to match the **entire finished video** in one forward pass (Proposition 1). Crucially, every frame in a joint training input shares the *same* noise level `s`.
+
+![Original Figure 1: Akari solution video and the denoising schedules of joint versus autoregressive generation](/arxiv-visuals/arxiv-chain-of-frames-requires-autoregressive-generation/overview.png)
+
+*Figure 1. Joint generation (panel 2) runs a fixed `T` steps over all noisy frames together, finishing none until the end. Autoregressive generation (panel 3) finishes each frame in `k` steps and feeds clean completed states forward, so serial computation depth grows with the horizon `H`.*
+
+That shared noise level traps joint generation at both ends:
+
+- At **high noise**, intermediate frames are almost pure noise, so predicting Frame 10 requires jumping all the way from Frame 0 to Frame 10 inside one bounded-depth pass.
+- At **low noise**, Frame 10 is already visible in its own noisy pixels, removing any pressure to compute it from Frame 9.
+- Nowhere in training does a joint network see clean Frames `0..8` paired with a noisy Frame `9`, so no denoising step is trained to *continue* a derivation that an earlier step began.
+
+By contrast, an autoregressive video model denoises Frame `i` conditioned on clean finished earlier frames, so its target is just one local transition (`F_i`). Each completed frame acts like a committed step of scratchpad memory, letting serial computation depth grow linearly with the number of frames (`H · k`). In a controlled depth sweep training `189` small transformers from scratch on `12×12` Game of Life tori (Appendix B, Table 7), a single forward pass predicts at most one generation per layer up to `4` layers and plateaus at `5` generations even at `12` layers (`99.9%` at `K=5`, crashing to `1.9%` at `K=6`), whereas chaining passes (`3×4`, `4×3`, `6×2`, `12×1`) solves generation `12` at **`98.9%–100%`**.
+
+### Game of Life: joint hits a cliff, and 100 denoising steps cannot move it
+
+Conway's Game of Life on `10×10` boards (`1,000` train / `1,000` held-out test boards per horizon `H ∈ {2, 5, 7, 10}`) isolates pure sequential rule composition (Section 5.1, Table 1):
+
+| Scheme | `LingBot-Video 1.3B` (`H=2 / 5 / 7 / 10`) | `Wan2.2-TI2V-5B` (`H=2 / 5 / 7 / 10`) |
+| --- | ---: | ---: |
+| Direct (final frame only, 40 steps) | 99.5% / 0.0% / 0.0% / 0.0% | 99.1% / 0.0% / 0.0% / 0.4% |
+| Joint (all frames together, 40 steps) | 99.4% / 99.5% / 97.2% / **2.6%** | 98.4% / 98.6% / 97.8% / **3.5%** |
+| Autoregressive (`k=5` steps/frame) | 99.8% / 99.7% / 99.5% / **99.9%** | 97.2% / 97.2% / 98.6% / **98.8%** |
+
+Direct prediction fails past `H=2`. Joint generation stretches to `H=7` (`97.2%`–`97.8%`), then falls off a cliff at `H=10` (`2.6%`–`3.5%`). Autoregressive generation stays above `97%` at every horizon—reaching `95%+` validation accuracy within `5k–7.5k` updates at `H=10`, while joint models remain under `5%` through `20k` updates.
+
+Could joint models simply need more denoising iterations? No (Figure 3, Appendix C Table 8). Sweeping the trained `LingBot` joint models from `10` to `100` denoising steps changes no solve rate by more than `0.6` points past `40` steps. At `H=10` with `100` denoising steps—**twice as many sequential network evaluations as AR uses (`50`)**—the joint model still solves only **`2.5%`** of boards.
+
+### Frame edits prove joint models aren't stepping from frame `t-1` to frame `t`
+
+Section 5.2 puts joint denoising under two surgical tests on `LingBot`:
+
+1. **When is the answer locked in?** Decoding the clean-video estimate at every step of the `H=7` joint model shows that on the median solved puzzle, Frame 7 already matches its final output near noise level `s ≈ 0.95` (after just `6` of `40` default steps, or `3` of `40` when the schedule puts fewer steps at high noise). Noise level, not step count, fixes the answer—and at `H=10`, accuracy decays sharply from `97.8%` at generation `5` to `72.4%` at generation `6` and `17.0%` at generation `7` (Table 8).
+2. **Pinning an edited frame during sampling (Table 2):** If the joint model derived generation `7` from generation `6` (or `5` from `4`), flipping `8` cells on the pinned frame should propagate through Conway's rules into the next frame. Instead, on `77.8%` (`H=7`) and `77.1%` (`H=5`) of puzzles, the next frame ignores the edit and still outputs the *original unedited* true board! Across cells whose rule-true successor changed, the next frame follows the edit only **`1.4%–4.9%`** of the time (producing the full edited successor on just `1` of `1,000` boards at `8` flips and `0` at `32` flips).
+3. **Pinning true boards at `H=10` (Table 3):** Pinning the true board right *before* generation `r` raises generation `r` by at most `6.3` points (`2.6% → 8.9%` at generation 10). Strikingly, pinning the true boards *after* generation `r` raises generation `r` by up to **`70.8` points** (`17.0% → 87.8%` at generation 7). A joint model uses bidirectional context across the clip rather than running forward causal transitions.
+
+### Logic puzzles: AR pulls ahead as derivations lengthen—and shuffling reveals why
+
+Across ten logic puzzle games (`Akari, Aqre, Creek, Double Choco, Guide Arrow, LITS, Pencils, Putteria, Sashigane, Shikaku`; `1,000` test puzzles each, `LingBot-Video 1.3B`; Table 4), the model must also *choose* what to deduce next. AR beats joint generation on **9 of 10 games** (significantly on 6 under Holm-adjusted McNemar tests, `p < 0.001`), averaging **`76.5%`** versus **`67.8%`** for Joint and **`65.0%`** for Direct (using `35–62` evaluations per puzzle on average vs. `40` for Joint, even though Joint is handed the ground-truth reference trajectory length). The sole exception is `Shikaku` (`39.3%` AR vs. `40.6%` Joint).
+
+Crucially, AR's advantage widens sharply with trajectory length: from the shortest third of each game's puzzles to the longest third, the average `AR − Joint` lead expands from **`+3.6` points to `+13.9` points** (`+30.1` on Akari, `+27.9` on Putteria, `+21.4` on Creek, `+21.0` on Double Choco; Appendix F Table 13). On all `4,000` test puzzles of Akari and Putteria (Figure 5), AR stays at **`88%+`** across every length bucket while Joint drops from `> 93%` on the shortest puzzles to **`52%`** (Akari) and **`60%`** (Putteria) on the longest—tracking Direct prediction's decline almost in parallel.
+
+![Original Figure 5: Akari and Putteria solve rates by trajectory length across 4,000 test puzzles](/arxiv-visuals/arxiv-chain-of-frames-requires-autoregressive-generation/puzzle_length.png)
+
+*Figure 5. As puzzles require more deduction steps, autoregressive generation stays flat near 90%+ while joint generation falls off sharply alongside direct final-frame prediction.*
+
+Finally, the Akari trajectory controls (Section 5.4, Table 5, `20k` updates) deliver the paper's most counterintuitive side finding:
+
+| Akari training trajectory (`20k` updates) | Joint solve rate | AR solve rate |
+| --- | ---: | ---: |
+| Original (ordered deductions + visual cues) | 71.6% | **93.4%** |
+| Original intermediate frames, **shuffled** | **74.6%** | **10.7%** |
+| Bulb-placement frames only, solver order | 79.4% | 84.1% |
+| Same bulb frames, random order | 71.4% | 34.5% |
+| Input copies, then solution / Noise, then solution | 58.6% / 56.8% | — |
+| Direct prediction (no intermediate frames) | 66.3% | — |
+
+Shuffling intermediate training frames devastates AR (`93.4% → 10.7%`, with `34.0%` hitting the solution on *some* frame before generating past it), yet **does not hurt Joint at all (`71.6% → 74.6%`)**! Still, intermediate frames are not useless to Joint: replacing them with input copies (`58.6%`) or Gaussian noise (`56.8%`) drops Joint *below* Direct (`66.3%`). For a joint model, intermediate states work as auxiliary multi-task supervision that makes the board easier to predict—not as ordered steps in a chain of reasoning. Meanwhile, stripping out the non-bulb "rule-out" frames costs AR up to `23.6` points on puzzles where `5+` frames are removed (Table 17), confirming AR genuinely uses those intermediate deductions as visual scratchpad memory.
+
+## Core Concepts
+
+**Serial depth vs. denoising step count.** Running `100` joint denoising steps looks like `100` sequential layers of thinking, yet because every training step targets the whole clean video at a shared noise level, extra denoising steps mostly refine an answer already locked near `s ≈ 0.95`. Autoregressive generation expands *true* serial depth because every completed frame enters the next frame's clean conditioning.
+
+**Order-dependence as a test of genuine chaining.** In Akari, a video can display neat step-by-step frames even when the model never computed them sequentially. Shuffling intermediate frames (crashing AR by `82.7` points while nudging Joint up `+3.0`) and pinning edited Game of Life boards (ignored on `95%+` of affected cells) separate real step-by-step computation from parallel approximation dressed up as a sequence.
+
+**Auxiliary supervision vs. executable state.** Joint generation still outperformed Direct on average (`67.8%` vs. `65.0%`) and beat noise/copy dummy clips (`71.6%` vs. `56.8%–58.6%`), showing that supervising intermediate frames helps shape representations—even when the sampler cannot chain them causally across long horizons.
+
+## The Insight
+
+Generating a video whose frames depict step-by-step reasoning does not mean the video model *computed* the answer step by step. Under joint full-clip denoising, training ties every denoising iteration to the entire clean clip at once, capping effective reasoning depth regardless of how many denoising steps you add at test time. To get true chain-of-thought-style scaling in video—where longer derivations keep working—the model must commit earlier frames (or small blocks) before generating later ones.
+
+## A Critical Reading
+
+The methodology is unusually rigorous for video reasoning: identical backbones and LoRA recipes across Direct, Joint, and AR; exact programmatic state decoding instead of subjective VLM judges; a clean theoretical foundation (Propositions 1–3) backed by a `189`-model depth sweep, frame-pinning interventions, and frame-shuffling controls; plus transparent reporting of compute (`~8,100` RTX 4090-equivalent GPU-hours) and LLM coding/drafting assistance. I have not independently audited the code or dataset pipeline.
+
+Several scope limits matter when projecting these results onto broader video models (Appendices A.5, B, G, I, J):
+
+- **Only the two extremes were tested:** Experiments compare full-clip joint denoising (`b = H`) against single-frame clean-context AR (`b = 1`). Intermediate block-autoregressive sizes (`1 < b < H`), noisy-context training (Diffusion Forcing, MAGI-1), and discrete masked diffusion (which commits symbols across rounds) are explicitly left outside the empirical comparison.
+- **Deterministic Markovian grids with no backtracking:** Every puzzle frame shows the full board state (so AR only conditioned on the single last frame) and every training trajectory is deterministic without wrong turns or retractions. Open-world physical simulation and real-world planning involve partial observability, stochasticity, and multi-frame history where AR exposure bias (error accumulation across frames) can become a sharper trade-off.
+- **Asymmetries and exceptions in the experiments:** In the main puzzle table, Joint received the ground-truth reference length—when forced to use fixed lengths across six games, Joint dropped from `81.0%` to `49.3%` (shortest) and `74.8%` (longest; Appendix J Table 18)—yet Joint also processed `3–5×` more target tokens per gradient update than AR (Appendix G Table 14). On `Shikaku`, AR did not beat Joint (`39.3%` vs. `40.6%`), and in the Appendix B depth sweep one `L=8, K=6` seed reached `76.8%` and was still climbing at `60k` updates, showing optimization budget interacts with depth limits.
+
+## What You Can Use
+
+If you are designing or evaluating video models for multi-step visual planning, physical rollout, or puzzle solving, three concrete engineering checks carry over directly:
+
+1. **Choose block-autoregressive or frame-autoregressive generation over full-clip joint denoising** whenever each state depends causally on earlier states—keeping block size `b` small enough that one block's forward passes can compute the deductions inside it, rather than trying to rescue a joint denoiser by cranking up inference denoising steps (`40 → 100` buys almost nothing).
+2. **Audit "chain of frames" claims with order-shuffling and mid-rollout edit tests.** Looking at pretty intermediate frames or final-frame accuracy cannot prove sequential reasoning; test whether perturbing frame `t` actually propagates into frame `t+1` and whether accuracy holds up on the longest trajectories rather than the shortest third.
+3. **Preserve explicit visual scratchpad cues in AR training trajectories.** In Akari, dropping intermediate rule-out frames hurt AR by up to `23.6` points on long puzzles—just like chain-of-thought tokens, intermediate visual marks that encode constraints pay off directly when later frames condition on them.
+
+These are practical design transfers from the paper's controlled benchmarks, not guaranteed results for arbitrary natural-video domains.
+:::
+
+:::zh
+**论文**: [2612.00090](https://arxiv.org/abs/2612.00090) — Chain of Frames Requires Autoregressive Generation
+**作者**: Pablo Acuaviva、Sebastian Stapf、Aram Davtyan、Paolo Favaro
+**分类**: cs.CV、cs.AI
+**阅读范围**: 原始 arXiv HTML，正文第1—6节及附录A—J，未截取文字；已查看原图1、图3与图5，下文原样附原图1与图5，其余图示据图注与数据表解读。
+本文据原文解读，没有独立同行评审、代码与数据审计或实验复现。
+
+## 问题
+
+先看图1里的点灯谜题（Akari）：第0帧给出初始棋盘，此后每一帧做一轮逻辑推理——放下一盏灯泡，或者标出不能放灯泡的格子——直到第11帧解出完整棋盘。
+因为视频天然沿时间展开，近来不少人把视频生成模型的每一帧看作推理的一步，称为视觉版的**帧链（chain of frames）**，用来类比大语言模型的思维链（chain of thought）。
+
+但这个类比背后藏着一个关键结构差别。
+语言模型写思维链是一个词元接一个词元写，每一步都建立在前面已经定稿的干净词元之上。
+而大多数视频扩散或流匹配模型采用的是**整段联合去噪（joint denoising）**：每个去噪步同时更新整段视频里的*所有*帧，直到最后一步才一起出炉。
+此前有研究看到联合去噪前期会浮现候选解、后期收敛到唯一答案，便把去噪迭代当成“逐步推理”。
+但扩散模型每步估计的干净画面其实是后验均值——多个合理答案叠在一起，随着噪声降低逐渐清晰（类似退火）——这本身并不能证明模型真在拿第 `t-1` 帧去推第 `t` 帧。
+
+这篇论文提出了一个直击要害的问题：**当解题步骤变长时，整段联合去噪的视频模型真能做多步视觉推理吗？还是说，真正的帧链必须靠自回归生成？**
+为了不用主观的视觉大模型裁判，作者搭建了一套可精确解码校验的数据流水线，生成了 `332` 万条谜题解题视频（覆盖 `50` 种逻辑谜题与 `328` 类变体数独），并在相同视频基座（`LingBot-Video 1.3B` 与 `Wan2.2-TI2V-5B`）上，用康威生命游戏和十种逻辑谜题正面对比**直接预测终帧（Direct）**、**整段联合生成（Joint）**和**逐帧自回归生成（AR）**。
+
+## 翻译
+
+### 为什么联合去噪的训练目标，天生学不会“一步接一步算”
+
+在跑实验之前，作者先从训练目标上把病根挑明了（第3.2节与附录A，命题1—3）。
+在矫正流（rectified flow）训练下，联合去噪网络在任意噪声水平 `s` 预测速度场，数学上等价于要求它在一次前向传播里直接交出**整段干净视频**（命题1）。
+关键在于，整段视频的所有帧在输入时共享**同一个噪声水平 `s`**。
+
+![原图1：Akari解题视频以及整段联合生成与逐帧自回归生成的去噪调度对比](/arxiv-visuals/arxiv-chain-of-frames-requires-autoregressive-generation/overview.png)
+
+*图1：联合生成（图2）在固定 `T` 步里同步更新全部带噪帧，直到结束前没有一帧完工；自回归生成（图3）每 `k` 步完成一帧并作为干净条件喂给下一帧，串行计算深度随总帧数 `H` 线性增长。*
+
+共享噪声水平把联合去噪卡在了两头：
+
+- 在**高噪声**阶段，中间帧几乎全是雪花，想猜对第10帧，网络只能在单次固定深度的前向里直接从第0帧跳到第10帧。
+- 在**低噪声**阶段，第10帧的轮廓已经显露在它自己的带噪像素里，模型顺着画面修补就行，压根没动力从第9帧按规则往后算。
+- 整个训练过程里，联合模型从未见过“前8帧干净、第9帧带噪”的输入，因此没有任何一个去噪步被训练去**接续**前一步算到一半的推理。
+
+逐帧自回归（AR）正好相反：生成第 `i` 帧时，前面已完成的帧是干净条件，训练目标缩减成单步局部转移（`F_i`）。
+每定稿一帧就像在草稿纸上写实一行中间结论，串行计算深度随帧数 `H` 线性拉长（`H · k`）。
+作者还在 `12×12` 环形生命游戏上从零训练了 `189` 个不同层数的小型Transformer（附录B、表7）：单次前向最多每层推进1代（4层以内），即使拉到 `12` 层也卡死在 `5` 代（第5代 `99.9%`，第6代暴跌至 `1.9%`）；而把网络前向串起来做块自回归（`3×4`、`4×3`、`6×2`、`12×1`），推进到第 `12` 代的解题率高达 **`98.9%—100%`**。
+
+### 生命游戏：联合去噪撞上悬崖，加到100去噪步也纹丝不动
+
+在 `10×10` 康威生命游戏上（每个步长 `H ∈ {2, 5, 7, 10}` 各 `1,000` 训练棋盘与 `1,000` 测试棋盘），每帧严格套用固定规则（第5.1节、表1）：
+
+| 生成方式 | `LingBot-Video 1.3B`（`H = 2 / 5 / 7 / 10`） | `Wan2.2-TI2V-5B`（`H = 2 / 5 / 7 / 10`） |
+| --- | ---: | ---: |
+| 直接预测终帧（Direct，40步） | 99.5% / 0.0% / 0.0% / 0.0% | 99.1% / 0.0% / 0.0% / 0.4% |
+| 整段联合去噪（Joint，40步） | 99.4% / 99.5% / 97.2% / **2.6%** | 98.4% / 98.6% / 97.8% / **3.5%** |
+| 逐帧自回归（AR，每帧 `k=5` 步） | 99.8% / 99.7% / 99.5% / **99.9%** | 97.2% / 97.2% / 98.6% / **98.8%** |
+
+直接预测超过 `H=2` 就归零；联合生成虽能撑到 `H=7`（`97.2%`—`97.8%`），一到 `H=10` 立刻断崖式跌到 **`2.6%`—`3.5%`**。
+而逐帧自回归在所有步长上稳居 `97%` 以上，在 `H=10` 上仅需 `5k—7.5k` 次更新就跨过 `95%` 验证线，联合模型训到 `20k` 次仍趴在 `5%` 以下。
+
+是不是联合模型的去噪步数给少了？不是（图3、附录C表8）。
+把训好的 `LingBot` 联合模型从 `10` 步一路调到 `100` 步，超过 `40` 步后任何曲线波动都不超过 `0.6` 个百分点。
+在 `H=10` 上跑满 `100` 个去噪步——串行前向次数已经是AR全流程（`50`次）的**两倍**——联合模型的解题率依然停在 **`2.5%`**。
+
+### 帧编辑实验实锤：联合模型根本没用前一帧推下一帧
+
+第5.2节在 `LingBot` 联合模型上做了三项“开颅”测试：
+
+1. **答案何时定死？** 把 `H=7` 联合模型每个去噪步的干净画面估计解码出来看，中位数棋盘在第7帧的结果早在噪声水平 `s ≈ 0.95` 附近就已定型（默认40步里的第6步；调整调度后甚至在第3步就定型）。定住答案的是噪声水平，不是迭代步数；到 `H=10` 时，正确率从第5代的 `97.8%` 急跌到第6代的 `72.4%`、第7代的 `17.0%`（表8）。
+2. **采样中途钉住修改后的中间帧（表2）：** 如果联合模型真在拿第6帧算第7帧（或第4帧算第5帧），采样时把第6帧随机翻转 `8` 个格子并钉死，下一帧理应按规则跟着变。实测却相反：在 `77.8%`（`H=7`）和 `77.1%`（`H=5`）的棋盘上，下一帧直接无视修改，照样吐出*未修改前*的原真值棋盘；在那些规则后继确实被改动的格子里，下一帧顺着修改变化的比例只有 **`1.4%—4.9%`**（翻转8格时1,000盘里只有1盘整帧按新规则演化，翻转32格时为0盘）。
+3. **在 `H=10` 上钉住真实棋盘（表3）：** 钉住第 `r` 代紧前面那一帧真值，对第 `r` 代正确率的提升最多只有 `6.3` 个百分点（第10代从 `2.6%` 升到 `8.9%`）；反过来，钉住第 `r` 代**后面**的未来真值帧，反而能把第 `r` 代拉高多达 **`70.8` 个百分点**（第7代从 `17.0%` 跳到 `87.8%`）。联合模型是在靠双向整段上下文拼图，而不是沿时间正向因果推导。
+
+### 十种逻辑谜题：推演越长AR赢越多，打乱中间帧彻底拆穿差异
+
+换成需要模型自己决定“下一步推什么”的十种逻辑谜题（`Akari、Aqre、Creek、Double Choco、Guide Arrow、LITS、Pencils、Putteria、Sashigane、Shikaku`，每种 `1,000` 测试题，`LingBot-Video 1.3B`；表4），AR在 **9种游戏上击败联合生成**（其中6种经Holm校正的McNemar检验显著，`p < 0.001`），十种均值 **`76.5%`**，明显高于联合生成的 **`67.8%`** 和直接预测的 **`65.0%`**（且联合生成在测试时还额外获知了标准解题帧数，而AR平均每题只需 `35—62` 次前向评估，与联合的 `40` 次接近）。唯一例外是 `Shikaku`（AR `39.3%` 对联合 `40.6%`）。
+
+更关键的是，**题目越长，AR拉开的差距越大**：把每种游戏按参考轨迹长度切成短、中、长三等份，`AR − Joint` 的平均优势从最短三分之一的 **`+3.6` 个百分点** 暴涨到最长三分之一的 **`+13.9` 个百分点**（`Akari` 高达 `+30.1`、`Putteria` `+27.9`、`Creek` `+21.4`、`Double Choco` `+21.0`；附录F表13）。
+在 `Akari` 和 `Putteria` 各 `4,000` 道测试题上（图5），AR在所有长度区间都稳在 **`88%` 以上**，联合生成却从最短题的 `93%+` 一路滑落到最长题的 **`52%`** 和 **`60%`**，走势几乎贴着直接预测一起往下掉。
+
+![原图5：Akari与Putteria在4,000道测试谜题上按参考轨迹长度分组的解题率](/arxiv-visuals/arxiv-chain-of-frames-requires-autoregressive-generation/puzzle_length.png)
+
+*图5：随着所需推理步数增加，自回归生成（AR）在两种谜题上都稳守90%上下，而联合生成（Joint）与直接预测终帧（Direct）一样大幅滑坡。*
+
+第5.4节在 `Akari` 上做的轨迹对照（表5，统一训练 `20k` 步）给出了全篇最反直觉的副发现：
+
+| Akari 训练轨迹设置（`20k` 步） | 联合生成解题率 | 自回归（AR）解题率 |
+| --- | ---: | ---: |
+| 原始轨迹（有序推理 + 视觉辅助记号） | 71.6% | **93.4%** |
+| 原始中间帧**随机打乱顺序** | **74.6%** | **10.7%** |
+| 仅保留放灯泡帧（按求解器顺序） | 79.4% | 84.1% |
+| 同样的灯泡帧（随机顺序） | 71.4% | 34.5% |
+| 重复输入帧再接答案 / 高斯噪声再接答案 | 58.6% / 56.8% | — |
+| 直接预测终帧（无中间帧） | 66.3% | — |
+
+把中间帧顺序打乱，AR立刻从 **`93.4%` 崩到 `10.7%`**（即便放宽到任意一帧命中答案也只有 `34.0%`）；而联合生成不仅没掉，还从 **`71.6%` 涨到了 `74.6%`**！
+但中间帧对联合生成并非毫无用处：换成输入复制帧（`58.6%`）或高斯噪声（`56.8%`）后，联合生成掉到了直接预测（`66.3%`）以下。
+这说明对联合模型而言，中间帧只是辅助表征的多任务提示，并不是按顺序执行的推理步骤。
+反过来，把“排除不可放灯泡格子”的辅助帧删掉，AR在删去 `5` 帧以上的难题上暴跌 `23.6` 个百分点（表17），印证AR真的把这些中间标记当成视觉草稿在用。
+
+## 核心概念
+
+**串行计算深度 vs 去噪步数。** 跑 `100` 步联合去噪听起来像“深思了100层”，但由于每一步都被训练去直奔整段干净视频且所有帧同噪，多加步数大多只是在细化早在 `s ≈ 0.95` 就定型的答案。
+自回归生成之所以能扩展*真正的*串行深度，是因为前一帧定稿后作为干净状态送进下一步，让固定深度网络能一层接一层叠加推演。
+
+**用“顺序敏感性”和“中途改帧”验明真伪推理。** 画面上看着像一步步解题，不等于模型真按那条链条算出来。
+打乱中间帧（AR狂掉 `82.7` 点、联合反升 `+3.0` 点）与中途改帧钉死（联合在 `95%+` 受影响格子上置之不理），把“真顺序计算”和“披着视频外衣的并行猜测”彻底分清。
+
+**辅助监督 vs 可执行的中间状态。** 联合生成平均仍略胜直接预测（`67.8%` 对 `65.0%`），且高于噪声/复制伪轨迹，说明中间帧作为训练监督仍有助于塑造表征，只是整段联合采样无法把它们串联成可扩展的长链计算。
+
+## 洞见
+
+视频画面呈现出一步步推导的过程，并不意味着模型真的在一步步计算。
+在整段联合去噪下，训练目标把每个去噪步都绑在了整段终稿上，无论测试时多加多少去噪步，有效串行推理深度都被天花板锁死。
+想要视频模型像语言模型思维链那样随步骤增长保持战力，就必须采用自回归（或足够小的块自回归）生成，让前面的帧先落定、再供后面的帧继续往下算。
+
+## 博导审稿
+
+这篇论文的实验控制非常干净：Direct、Joint、AR共用同一视频基座与LoRA配置；靠精确程序解码校验每一帧，避开了视觉大模型裁判的噪声；理论命题（命题1—3）与 `189` 个小模型深度扫描、帧编辑干预、打乱轨迹对照环环相扣；并如实交代了总算力（约 `8,100` 张RTX 4090等效GPU小时）以及LLM辅助写码与行文的情况。
+本文未独立审计其代码或数据生成流水线。
+
+外推到通用视频世界模型时，有几项明确边界需要留意（附录A.5、B、G、I、J）：
+
+- **只对比了两个极端采样方式：** 实验只测了整段联合（`b = H`）与单帧干净条件AR（`b = 1`）。介于两者之间的块自回归（`1 < b < H`）、带噪条件训练（如Diffusion Forcing、MAGI-1）以及会在多轮间提交离散符号的掩码扩散，都不在本文实测范围内。
+- **确定性、马尔可夫且无回溯的二维棋盘：** 每帧都完整展示当前棋盘（AR只以最近一帧为条件），且训练轨迹全无试错回溯。真实物理世界和开放规划往往部分可观测、具随机性且依赖多帧历史，自回归逐帧累积的暴露偏差（exposure bias）在那些场景下的代价仍需另测。
+- **实验细节与例外：** 主谜题表里联合生成拿到了真实参考帧数（附录J表18显示，一旦改成固定帧数，联合在六种游戏上的均值会从 `81.0%` 掉到最短帧的 `49.3%` 或最长帧的 `74.8%`），但联合每次更新看到的监督词元也比AR多 `3—5` 倍（附录G表14）。`Shikaku` 上AR未胜出（`39.3%` 对 `40.6%`）；附录B深度扫描里 `L=8, K=6` 有一颗种子在6万步停训时已达 `76.8%` 且仍在上升，说明训练预算与深度上限存在交互。
+
+## 启发
+
+如果你正在把视频模型用于多步视觉规划、物理推演或图形解题，论文的三条结论可以直接放进架构与评测清单：
+
+1. **凡是后一状态因果依赖前一状态的任务，优先选逐帧或小块自回归，而不是给联合去噪狂加推理步数。** 让每个生成块小到单块前向就能算完块内推导；指望把联合去噪从 `40` 步拉到 `100` 步来补长程推理基本徒劳。
+2. **评测任何“视觉思维链 / 帧链”方案，必做“按长度分组”和“中途扰动测试”。** 只看平均分或画面顺不顺眼会误判：检查在最长三分之一样本上优势还在不在，以及改掉中间一帧后下一帧到底跟不跟着变。
+3. **训练自回归视觉推理轨迹时，保留显式的中间约束记号。** 在 `Akari` 上删去“排除格子”的中间帧会让AR在难题上掉 `23.6` 个百分点——就像文本思维链里的中间推演步骤一样，能让后续帧直接读到的视觉草稿记号实打实有用。
+
+以上是由受控谜题实验提炼的工程迁移建议，不等同于任意自然视频域上的现成保证。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.00090; sha256: 306c4287e6d98a373b99ab1807157b0f444a0e54dbd83d240fd1b97add23e834; Untruncated original HTML Sections 1-6 and Appendices A-J read; Figures 1, 3, and 5 visually inspected, with Figures 1 and 5 reproduced unchanged; remaining figures read via captions and tables; Akari and Game of Life examples follow paper Figures 1, 3, 5 and Tables 1-5; Propositions 1-3, 189-model depth sweep (Table 7), denoising step sweep (Table 8), frame-edit pinning (Tables 2-3), 10-game comparison (Table 4), Akari shuffled/bulb controls (Tables 5, 16-17), and fixed-length joint evaluation (Table 18) distinguished; Shikaku exception, reference-length advantage, token-exposure asymmetry, and continuous-only scope preserved; author source/readability checks only, no independent peer review, code/data audit or experiment reproduction. */}
