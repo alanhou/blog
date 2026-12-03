@@ -1,0 +1,269 @@
+---
+title:
+  en: "DR Tulu 2: Training Deep Research Agents in Simulated Search"
+  zh: "本地模拟，练出深度研究智能体"
+description:
+  en: "Training deep research agents with live web search hits severe latency tails, API bills, and rate limits. DR Tulu 2 introduces DR-Anything to co-design grounded tasks and local BM25 search environments with mined web distractors, cutting search wait times 233x and credit costs 260x while training a 4B pure-RL agent (DR-Tulu2-4B) to 49.3 average across 10 live benchmarks—and revealing why a weaker BM25 training retriever produces a stronger live-web searcher."
+  zh: "用真实网页搜索做长程强化学习训练深度研究智能体，很快会被长尾延迟、接口费用和并发限流卡住。DR Tulu 2 提出 DR-Anything，将基于文档生成的任务与混入网页干扰项的本地 BM25 模拟搜索环境联合构建，使单条轨迹的搜索等待时间降至原来的 1/233、搜索费用降至 1/260；纯强化学习练出的 4B 模型 DR-Tulu2-4B 在 10 项真实基准均分达 49.3，还揭示了一个反直觉现象：训练时用较弱的 BM25，反而比强稠密检索练出更擅长真实网页搜索的智能体。"
+date: 2026-12-03T14:08:00+08:00
+paperDate: 2026-12-01
+tags: ["arxiv", "ai", "cs.CL", "cs.LG", "deep-research", "reinforcement-learning", "agents", "retrieval"]
+image: "/arxiv-visuals/arxiv-dr-tulu-2-simulated-environments-deep-research-agents.png"
+---
+
+:::en
+**Paper**: [2612.02821](https://arxiv.org/abs/2612.02821) — DR Tulu 2: Scaling Simulated Environments for Deep Research Agents
+**Authors**: Zijian Chen, Gonçalo Faria, Jingming Zhuo, Rulin Shao, Shashank Gupta, Dongfu Jiang, Luke Zettlemoyer, Pang Wei Koh, Noah A. Smith, Faeze Brahman, Pradeep Dasigi, Akari Asai (Allen Institute for AI, University of Washington, University of Waterloo, Carnegie Mellon University)
+**Categories**: cs.CL, cs.LG
+**Reading scope**: Complete untruncated original arXiv HTML (Abstract, Sections 1–7, Appendices A–I); Figures 2 and 3 were downloaded and visually inspected before reproduction below. This is a source-based reading, without independent peer review, a code/data audit, or experiment reproduction.
+
+## The Problem
+
+A deep research agent does not answer from memory in one shot: it writes dozens or hundreds of search queries, opens pages, cross-checks conflicting facts, and keeps digging when early queries fail. Teaching that long-horizon habit via reinforcement learning (RL) runs straight into a physical wall when every training rollout calls live web search APIs (Sections 1 and 6.1):
+
+1. **Tail latency stalls entire training batches.** In group-based RL, a batch waits for its slowest rollout. Even with response caching enabled on live web search, the 95th-percentile search-and-fetch wait time per rollout is `207 s` (Table 4 / Section 6.1); across a group of `32` rollouts, there is an `81%` chance that at least one trajectory crosses that P95 mark and holds the whole cluster idle.
+2. **Rate limits cap cluster scaling.** A single rollout can issue up to `150` tool calls, so adding GPUs quickly saturates third-party search quotas. Even an enterprise-tier limit of `300 req/s` flattens training throughput around `64` rollout GPUs (Figure 3).
+3. **API bills and narrow local corpora trap both alternatives.** Across `DR-Tulu2-4B`'s training run, `9.10M` live searches would cost roughly `$4,548` at `$0.50` per `1,000` queries (Section 6.1). Replacing the web with a raw offline dump like Wikipedia removes API fees, yet off-the-shelf static corpora lack realistic web distractors and rarely extend beyond entity-centric trivia into multi-document science or financial filings.
+
+**DR Tulu 2** asks whether you can train a live-web deep research agent entirely inside fast, locally served simulated search environments—without paying a sim-to-real penalty.
+
+## The Explanation
+
+### Co-designing tasks and noisy local search worlds (`DR-Anything`)
+
+Rather than synthesizing questions on top of a fixed corpus or scraping a giant generic index, the authors introduce **DR-Anything** (Section 3), a framework that builds each task *together* with the local search environment that makes it challenging. Starting from a domain document collection `D_0` and as few as `100` seed prompts or entities `S`, it runs three stages:
+
+![Figure 2 from DR Tulu 2 illustrating the DR-Anything pipeline on a real Asta Scholar QA science query about capybara physiological parameters](/arxiv-visuals/arxiv-dr-tulu-2-simulated-environments-deep-research-agents/overview.png)
+*Figure 2 (adapted from the paper): In the Science domain, an exploratory deep research agent starts from a seed query (`"physiological parameters of capybara"`), issues `35` searches and `17` page reads to collect `75` facts across `50` documents, then compiles a grounded long-form question and `20` signed rubric items; sub-query mining adds web distractors before serving the merged corpus locally via BM25.*
+
+1. **Privileged task and verifier synthesis (Section 3.2).** A deep research agent explores `D_0` around each seed—searching, opening documents, and recording `(fact, supporting_document)` pairs—before writing a complex question `q_j` and an automated verifier `v_j` (either a short factoid answer or a set of signed rubric criteria scored between `-10` and `+10`). Because the generator reads the actual evidence documents before drafting the prompt, tasks naturally span multi-document science literature and SEC financial filings rather than only Wikipedia chains.
+2. **Sub-query distractor mining (Section 3.3 and Appendix C).** In a pilot audit of `63,713` real queries issued by `Qwen3.5-4B` on BrowseComp, questions averaged `9.6` clues while each individual search query addressed only `2.33` clues (`60.6%` targeted at most `2` clues). A realistic simulator therefore cannot only include pages matching the full question: it must contain the plausible wrong pages an agent bumps into when searching *partial* clues. `DR-Anything` uses `GPT-4o` to decompose each synthesized question into sub-queries, runs a **one-time** Serper web fetch for the top-10 pages per sub-query, and merges those mined hard negatives with the seed corpus `D_0`.
+3. **Local CPU BM25 serving.** Once built, the combined corpus is indexed locally with **BM25** and queried over memory/CPU during RL—zero live API calls during training.
+
+Using `DR-Anything`, the authors construct three domain environments (Section 4.1, Appendix F):
+
+- **General Web:** `1,131` pass-rate-filtered multi-hop questions (from PopQA/Wikipedia seeds) backed by `258,477` documents.
+- **Science:** `100` long-form synthesis questions from Asta Scholar QA (`40` biology, `40` chemistry, `20` physics) backed by `13,501` documents and rubric verifiers.
+- **Finance:** `100` financial-reasoning questions grounded in 2025–2026 SEC filings, backed by `3,939` documents.
+
+### Pure RL training without SFT or an external summarizer
+
+`DR-Tulu2-4B` starts directly from `Qwen3.5-4B` and uses **pure reinforcement learning (DPPO/GRPO) with zero supervised fine-tuning (SFT)** from teacher trajectories (Section 4.2, Appendix G). It operates inside a `128K`-token context window with up to `150` tool calls per rollout and just two lightweight tools:
+
+- `search(query)` returning the top `10` result snippets (first `180` characters each).
+- `webterminal(command)` letting the agent inspect raw fetched documents directly with shell utilities like `grep`, `head`, and `sed`—removing the external `30B` page-summarizer LLM that several competing open agents rely on.
+
+Training proceeds sequentially across the three simulated environments: `400` updates on General Web, then `200` on Science, then `100` on Finance. Rewards are graded by `Qwen3.8-27B` (using a two-stage extract-then-match judge on short-form answers to stop the agent from hedging with multiple guesses, plus `-1` for unfinished rollouts and `-0.05` per malformed tool call).
+
+### Speed, cost, and live-web benchmark results
+
+Locally simulated retrieval transforms RL economics (Section 6.1, Figure 3, Table 4):
+
+![Figure 3 from DR Tulu 2 comparing rollout wait times at 16 vs 256 GPUs and simulated training throughput against Web API rate limits of 100, 200, and 300 req/s](/arxiv-visuals/arxiv-dr-tulu-2-simulated-environments-deep-research-agents/throughput.png)
+*Figure 3 (adapted from the paper): Left, simulated local search keeps rollout wall-clock time essentially flat when scaling from `16` to `256` GPUs, whereas live Web API calls suffer severe queuing delays; Right, training throughput under live Web API caps (`100`, `200`, `300 req/s`) plateaus early while local simulation keeps scaling.*
+
+- **233x shorter search wait and 260x lower search credit cost:** Across domains, local retrieval shrinks average search-and-fetch wait time per rollout `233`-fold (overall P95 drops from `207 s` to `2.54 s`; in General Web, P50 falls from `90.23 s` to `1.34 s` and P95 from `170.19 s` to `2.46 s`, Table 4). In a 24-hour `16`-GPU comparison, simulation completed `320` updates versus `211` with cached live search (`+52%`). Building all three datastores required just `35,030` one-time Serper queries (`$17.52`) instead of `9.10M` live training searches (`~$4,548`).
+- **No observed sim-to-real gap:** Paired RL runs trained in local simulation versus live web search across General Web, Science, and Finance match each other on live-web evaluation (Section 6.1, Figure 4a).
+
+Evaluated on the **live web** across `10` diverse benchmarks (with Hugging Face and answer repositories blocked to prevent contamination, Table 1), `DR-Tulu2-4B` sets a new open-agent high on `9` of `10` tasks:
+
+| Model | Size | SFT / RL | BC | BC-Plus | FinSC | FS-Res | SEAL-0 | GAIA | DSQA | HLE | HSCode | DRB-II | Avg. |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GPT-6.1-sol` (ref.) | — | — | 80.8 | 87.0 | 75.7 | 53.6 | 54.1 | 83.5 | 87.4 | 60.4 | 47.6 | 48.6 | 67.9 |
+| `GPT-5` (ref.) | — | — | 55.1 | 56.5 | 69.6 | 33.6 | 37.8 | 78.0 | 71.3 | 34.2 | 45.4 | 39.0 | 52.0 |
+| `Qwen3.5-397B` (ref.) | 397B-A17B | — | 46.8 | 52.5 | 60.9 | 31.2 | 46.8 | 78.0 | 63.9 | 35.3 | 46.5 | 39.7 | 50.2 |
+| `Nemotron 3 Super` (ref.) | 120B-A12B | — | 26.5 | 33.0 | 54.5 | 21.4 | 43.2 | 70.9 | 57.7 | 28.3 | 37.7 | 34.6 | 40.8 |
+| `Qwen3.5-4B` (base) | 4B | No / No | 23.9 | 24.9 | 43.0 | 15.6 | 26.1 | 52.8 | 34.4 | 18.2 | 36.1 | 32.5 | 30.8 |
+| `ABSeeker-4B + summ.` | 4B + 30B | Yes / Yes | 30.8 | 32.2 | 46.3 | 14.9 | 32.4 | 71.7 | 44.8 | 26.5 | 32.8 | 26.8 | 35.9 |
+| `QUEST-35B-RL + summ.` | 35B + 30B | Yes / Yes | 35.6 | 39.2 | 50.9 | 16.3 | 32.4 | 74.8 | 48.0 | 31.2 | 29.0 | 32.7 | 39.0 |
+| `Tongyi-DR + summ.` | 30B + 30B | Yes / Yes | 42.3 | **53.6** | 51.9 | 7.5 | 36.0 | 73.2 | 53.4 | 31.0 | 19.3 | 28.3 | 39.6 |
+| **`DR-Tulu2-4B`** | **4B** | **No / Yes** | **44.6** | 53.1 | **57.8** | **39.0** | **46.8** | **78.7** | **57.7** | **31.7** | **41.8** | **41.3** | **49.3** |
+
+All benchmarks except `DRB-II` (rubric score) report accuracy in `%`; `BC-Plus` uses local BM25 while the other nine run against the live web. `DR-Tulu2-4B` beats its `Qwen3.5-4B` base by `+18.5` points, beats the strongest open agent (`Tongyi-DR 30B` plus a `30B` summarizer) by `+9.7` points overall, outperforms `Nemotron 3 Super 120B` on `9` of `10` tasks, and lands within `0.9` points of `Qwen3.5-397B-A17B` (`50.2`)—even edging out `GPT-5` on `FS-Research`, `SEAL-0`, `GAIA`, and `DRB-II`.
+
+### Why the weaker retriever (`BM25`) builds a stronger live-web agent
+
+The paper's most surprising ablation (Section 6.2, Table 2, Figure 5) holds the `1,131` General Web tasks fixed and swaps only the simulated training retriever: lexical **BM25** versus a much stronger dense embedding model (**`Qwen3-Embedding-8B`**).
+
+| Trained Agent (`400` updates) | BC-Plus (BM25) Acc. | BC-Plus (Qwen3-Emb) Acc. | Live BrowseComp Acc. | Live `#Search` / Q | Live `%Gave Up` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3.5-4B` (untrained) | 24.9% | 45.8% | 23.9% | 50.3 | 24.2% |
+| `π_Qwen3-Emb` (dense train) | 43.9% | **63.1%** | 22.7% | 30.3 | 17.4% |
+| **`π_BM25` (lexical train)** | **51.7%** | **63.1%** | **41.9%** | **57.1** | **5.4%** |
+
+When tested with `Qwen3-Embedding-8B`, both trained agents tie at `63.1%`. Yet on the **real live web (`BrowseComp`)**, the dense-trained agent collapses to `22.7%`—slightly *below* the untrained `Qwen3.5-4B` base (`23.9%`)—while the BM25-trained agent surges to `41.9%`.
+
+The behavioral trace explains why: because `Qwen3-Embedding-8B` forgives vague, multi-clue queries, `π_Qwen3-Emb` learns to make few searches (`13.7` calls/rollout by update `400`) and quits early on hard live-web tasks (`30.3` searches, giving up on `17.4%` of questions). BM25 forces precise keywords and frequent reformulation (`47.5` calls/rollout by update `400`), producing an agent that runs `57.1` searches per live question and gives up three times less often (`5.4%`). In Appendix E's illustrative trace (BrowseComp Q1039), `π_BM25` pivots through `53` searches to uncover the answer while `π_Qwen3-Emb` quits after `15`.
+
+## Core Concepts
+
+- **DR-Anything:** A task-and-environment co-design pipeline that explores a seed document store to generate grounded questions and verifiers, then mines one-time sub-query web distractors so a small local BM25 index mimics real search friction.
+- **Sub-query distractor mining:** Decomposing complex questions into partial-clue queries (matching how real agents search `~2.3` clues at a time) and fetching top-10 web results once to populate hard negatives in the local corpus.
+- **Retriever-induced persistence:** The training-time phenomenon where a stricter lexical retriever (`BM25`) penalizes lazy queries, shaping iterative search persistence that transfers far better to the messy live web than training against a forgiving dense retriever.
+- **Meta-level research transfer:** Sequential RL across General Web → Science → Finance raises *both* in-domain (`26.8 → 48.6`, 4 benchmarks) and zero-shot (`33.4 → 49.7`, 6 unseen benchmarks) averages at every stage, while closed-book accuracy without search barely moves (`6.9 → 7.9` vs `31.4 → 48.8` with tools, Section 6.3).
+
+## The Insight
+
+Think of training a search agent like training an athlete at altitude (an illustrative analogy): making the training environment *too* helpful can leave the policy soft when it meets the real world. In `DR Tulu 2`, local BM25 is not merely a cheap engineering compromise to dodge API bills—its strictness acts as beneficial resistance, forcing a `4B` model to decompose clues, pivot after dead ends, and verify raw pages through `webterminal` instead of memorizing facts. The closed-book ablation (Section 6.3, Figure 7) drives that home: `DR-Tulu2-4B` retains only `16%` of its tool-assisted score without search (`7.9` vs `48.8`), compared with `57%` for `GPT-6.1-sol` (`37.3` vs `65.7`), showing that small models can punch nearly two orders of magnitude above their parameter weight when RL teaches *how to search* rather than *what to memorize*.
+
+## A Critical Reading
+
+- **"Zero SFT" still leans heavily on frontier teacher models off-stage.** While `DR-Tulu2-4B` does no SFT on teacher trajectories, constructing the `DR-Anything` environments depends on proprietary/large models (`GPT-4.1`, `GPT-5.4-mini`, `GPT-6-sol`, `GPT-4o` for exploration, question/rubric synthesis, and sub-query generation) plus `Qwen3.8-27B` as the RL reward judge (Appendices F–G). The pipeline eliminates *live search* and *student SFT*, not frontier LLM compute during data curation and judging.
+- **Evaluation protocol caveats across baselines.** Several live-web benchmarks rely on LLM judges (`GPT-4.1` for GAIA and DSQA, `GPT-6.1-sol` for HLE, Appendix A), and the authors explicitly note (Section 5.1) that they disabled baseline context-compaction / discard-all mechanisms for uniformity—meaning some competing agents might score higher with their native memory-management scaffolds enabled.
+- **Unablated curriculum order and single base model.** The paper validates sequential Web → Science → Finance training on a single `4B` backbone (`Qwen3.5-4B`) across `3` domains, without comparing against mixed multi-task RL, reversed domain ordering, or larger student scales.
+- **Static snapshots cannot train temporal freshness.** Because each simulated corpus freezes one web snapshot, the simulator does not directly test breaking-news recency, login walls, or dynamic JavaScript pages encountered on the open web.
+
+## What You Can Use
+
+- **Build local distractor-enriched BM25 sandboxes before scaling agent RL.** A one-time sub-query scrape (`~$18` of search credits here) plus CPU BM25 removes the two worst RL bottlenecks—P95 API wait tails and rate limits—while keeping sim-to-real transfer intact.
+- **Do not automatically swap BM25 for a stronger dense retriever inside RL training.** Test downstream transfer before upgrading your training retriever: a forgiving embedding model can teach premature stopping and hurt real-world search accuracy by nearly `20` points.
+- **Give small agents a shell-like page inspector instead of a giant summarizer.** Replacing a separate `30B` summarizer model with `webterminal` commands (`grep`, `head`, `sed`) cuts inference cost and lets a `4B` model verify exact evidence directly on raw pages.
+- **Guard short-form RL judges against multi-answer hedging.** Using a two-stage judge (extract final answer first, then match against ground truth) prevents agents from gaming binary verifiers by listing several candidate answers.
+
+:::
+
+:::zh
+**论文**：[2612.02821](https://arxiv.org/abs/2612.02821) — DR Tulu 2: Scaling Simulated Environments for Deep Research Agents
+**作者**：Zijian Chen, Gonçalo Faria, Jingming Zhuo, Rulin Shao, Shashank Gupta, Dongfu Jiang, Luke Zettlemoyer, Pang Wei Koh, Noah A. Smith, Faeze Brahman, Pradeep Dasigi, Akari Asai（Allen Institute for AI、华盛顿大学、滑铁卢大学、卡内基梅隆大学）
+**分类**：cs.CL, cs.LG
+**阅读范围**：完整未截断的 arXiv 原文 HTML（摘要、第 1–7 节、附录 A–I）；正文复用的图 2 与图 3 均已下载并人工核验。本篇为基于原文的深度解读，不构成独立同行评审、代码/数据审计或实验复现。
+
+## 问题
+
+深度研究智能体不是靠参数记忆一口气作答，而是要连续发出几十上百次检索、翻看网页、交叉比对冲突信息，并在前几次查不到时换关键词继续挖。
+如果直接连真实网页搜索接口做长程强化学习（RL），很快会撞上三堵硬墙（第 1 节、第 6.1 节）：
+
+1. **长尾延迟拖慢整个训练批次。**
+   群体强化学习每一步都得等组里最慢的那条轨迹跑完。
+   即便给真实网页搜索加上缓存，单条轨迹的检索与抓取等待时间在 P95 仍高达 `207 s`（表 4 / 第 6.1 节）；按每组 `32` 条轨迹算，至少有一条撞上 P95 拖后腿的概率高达 `81%`。
+2. **接口限流锁死集群扩展。**
+   单条轨迹最多可调 `150` 次工具，GPU 一加多就会把第三方搜索配额打满。
+   哪怕是 `300 req/s` 的企业级限流，训练吞吐量也会在约 `64` 张采样卡处就彻底撞顶（图 3）。
+3. **搜索账单高昂，而现成离线语料又不够像真实网页。**
+   按每千次搜索 `$0.50` 估算，完整训练一轮的 `9.10M` 次实时搜索大约要花 `$4,548`（第 6.1 节）。
+   如果干脆换成现成的离线维基百科快照，虽省了接口费，却缺少真实互联网里鱼龙混杂的干扰网页，也很难走出实体问答，覆盖科学文献或公司财报这类多文档研究任务。
+
+**DR Tulu 2** 想回答一个直接的问题：能不能完全在高速的本地模拟搜索环境里训练深度研究智能体，放到真实互联网上测试还不掉点？
+
+## 翻译
+
+### 任务与模拟环境联合构建（`DR-Anything`）
+
+作者没有在固定语料上硬凑题目，也没有试图把整个互联网抓下来，而是提出 **DR-Anything** 框架（第 3 节），把「出题」和「造搜索环境」绑在一起做。
+只要给定一批领域源文档 `D_0` 和最少仅 `100` 个种子词或种子问题 `S`，流程分三步走完：
+
+![DR Tulu 2 图 2：以 Asta Scholar QA 中水豚生理参数为例展示 DR-Anything 的科学领域构建流程](/arxiv-visuals/arxiv-dr-tulu-2-simulated-environments-deep-research-agents/overview.png)
+*图 2（引自原论文）：在科学领域，探索智能体从真实种子问题 `"physiological parameters of capybara"` 出发，执行 `35` 次检索和 `17` 次网页阅读，从 `50` 篇文档中整理出 `75` 条事实，据此生成有据可查的长文问题与 `20` 条带正负权重的评分细则；再通过子查询挖掘混入网页干扰项，最终用本地 BM25 提供检索。*
+
+1. **基于文档探索的特权出题与验证器构造（第 3.2 节）。**
+   先让一个深度研究智能体围绕种子去翻阅 `D_0`，记录 `(事实, 支撑文档)` 证据对，再根据这些真实证据写出复杂问题 `q_j` 和自动评分器 `v_j`（事实题配标准答案，长文综合题配分值在 `-10` 到 `+10` 之间的评分细则）。
+   由于出题者先看过了真实材料，这套流程能自然扩展到科学文献和 SEC 财报，不再局限于维基百科多跳题。
+2. **按子查询挖掘真实网页干扰项（第 3.3 节、附录 C）。**
+   作者先分析了 `Qwen3.5-4B` 在 BrowseComp 上发出的 `63,713` 条真实检索，发现题目平均包含 `9.6` 条线索，而智能体每次检索平均只覆盖 `2.33` 条线索（`60.6%` 的检索不超过 `2` 条线索）。
+   这意味着逼真的模拟环境里不能只有整题相关的文档，还必须塞满智能体搜「局部线索」时会撞上的高迷惑性干扰页。
+   于是 `DR-Anything` 用 `GPT-4o` 把每道题拆成若干子查询，做**一次性** Serper 网页搜索抓取每个子查询的前 `10` 个页面，把这些难负例与源文档 `D_0` 合并。
+3. **本地 CPU 运行 BM25 检索。**
+   合并后的语料直接建本地 **BM25** 索引，整个强化学习期间零实时网页接口调用。
+
+据此，作者只靠少量种子就建出三个模拟环境（第 4.1 节、附录 F）：
+
+- **General Web（通用网页）**：从 PopQA/维基百科种子过滤出的 `1,131` 道多跳题，配 `258,477` 篇文档。
+- **Science（科学）**：`100` 道来自 Asta Scholar QA 的长文综合题（生物 `40`、化学 `40`、物理 `20`），配 `13,501` 篇文档和细则评分器。
+- **Finance（金融）**：`100` 道基于 2025–2026 年 SEC 申报文件的金融推理题，配 `3,939` 篇文档。
+
+### 不靠 SFT、不配外部摘要模型的纯 RL 训练
+
+`DR-Tulu2-4B` 直接从 `Qwen3.5-4B` 起步，全程只做**纯强化学习（DPPO/GRPO），完全不做教师轨迹监督微调（SFT）**（第 4.2 节、附录 G）。
+模型上下文长度为 `128K`，单条轨迹最多 `150` 次工具调用，手里只有两个轻量工具：
+
+- `search(query)`：返回前 `10` 条结果的 `180` 字符摘要。
+- `webterminal(command)`：允许模型直接用 `grep`、`head`、`sed` 等命令行工具翻看抓取下来的原始文档，从而省掉了许多开源研究智能体必须外挂的 `30B` 网页摘要模型。
+
+训练按三个模拟环境依次推进：General Web 跑 `400` 步 → Science 跑 `200` 步 → Finance 跑 `100` 步。
+奖励由 `Qwen3.8-27B` 判分：事实题采用「先抽取最终答案、再与参考答案比对」的两段式评审，防止模型一口气列好几个候选答案钻空子；未完成轨迹扣 `-1`，格式错误的工具调用每次扣 `-0.05`。
+
+### 速度、账单与真实网页基准表现
+
+换成局部模拟检索后，训练效率和扩展性发生了量级变化（第 6.1 节、图 3、表 4）：
+
+![DR Tulu 2 图 3：16 张卡与 256 张卡下的采样等待耗时对比，以及 100/200/300 req/s 网页接口限流下的训练吞吐扩展曲线](/arxiv-visuals/arxiv-dr-tulu-2-simulated-environments-deep-research-agents/throughput.png)
+*图 3（引自原论文）：左图显示，从 `16` 张 GPU 扩到 `256` 张 GPU 时，本地模拟检索的轨迹耗时几乎平直，而真实网页接口出现严重排队延迟；右图显示，真实接口在 `100`、`200`、`300 req/s` 限流下很快撞到吞吐上限，本地模拟则继续线性扩展。*
+
+- **等待时间降至 1/233，搜索费用降至 1/260**：三个领域平均来看，本地检索让单条轨迹的搜索与抓取等待时间缩短了 `233` 倍（整体 P95 从 `207 s` 降到 `2.54 s`；通用网页领域 P50 从 `90.23 s` 降到 `1.34 s`，P95 从 `170.19 s` 降到 `2.46 s`，表 4）。
+  在 `16` 卡 24 小时实测中，模拟环境完成 `320` 次更新，而带缓存的真实搜索只有 `211` 次（`+52%`）。
+  构建全部三个本地库只用了一次性的 `35,030` 次 Serper 查询（`$17.52`），省掉了 `9.10M` 次实时训练搜索（约 `$4,548`）。
+- **未观察到模拟到真实的落差（sim-to-real gap）**：在通用网页、科学、金融三个领域做配对对照时，模拟训练出的智能体在真实网页测试上与真实搜索训练的模型打平（第 6.1 节、图 4a）。
+
+在屏蔽了 Hugging Face 及答案仓库防泄漏的前提下，`10` 项基准的真实网页评测结果如下（表 1，除 `BC-Plus` 用本地 BM25、`DRB-II` 为细则分外，其余均为真实网页准确率 `%`）：
+
+| 模型 | 参数规模 | SFT / RL | BC | BC-Plus | FinSC | FS-Res | SEAL-0 | GAIA | DSQA | HLE | HSCode | DRB-II | 均分 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GPT-6.1-sol`（参考） | — | — | 80.8 | 87.0 | 75.7 | 53.6 | 54.1 | 83.5 | 87.4 | 60.4 | 47.6 | 48.6 | 67.9 |
+| `GPT-5`（参考） | — | — | 55.1 | 56.5 | 69.6 | 33.6 | 37.8 | 78.0 | 71.3 | 34.2 | 45.4 | 39.0 | 52.0 |
+| `Qwen3.5-397B`（参考） | 397B-A17B | — | 46.8 | 52.5 | 60.9 | 31.2 | 46.8 | 78.0 | 63.9 | 35.3 | 46.5 | 39.7 | 50.2 |
+| `Nemotron 3 Super`（参考） | 120B-A12B | — | 26.5 | 33.0 | 54.5 | 21.4 | 43.2 | 70.9 | 57.7 | 28.3 | 37.7 | 34.6 | 40.8 |
+| `Qwen3.5-4B`（基座） | 4B | 否 / 否 | 23.9 | 24.9 | 43.0 | 15.6 | 26.1 | 52.8 | 34.4 | 18.2 | 36.1 | 32.5 | 30.8 |
+| `ABSeeker-4B + 摘要器` | 4B + 30B | 是 / 是 | 30.8 | 32.2 | 46.3 | 14.9 | 32.4 | 71.7 | 44.8 | 26.5 | 32.8 | 26.8 | 35.9 |
+| `QUEST-35B-RL + 摘要器` | 35B + 30B | 是 / 是 | 35.6 | 39.2 | 50.9 | 16.3 | 32.4 | 74.8 | 48.0 | 31.2 | 29.0 | 32.7 | 39.0 |
+| `Tongyi-DR + 摘要器` | 30B + 30B | 是 / 是 | 42.3 | **53.6** | 51.9 | 7.5 | 36.0 | 73.2 | 53.4 | 31.0 | 19.3 | 28.3 | 39.6 |
+| **`DR-Tulu2-4B`** | **4B** | **否 / 是** | **44.6** | 53.1 | **57.8** | **39.0** | **46.8** | **78.7** | **57.7** | **31.7** | **41.8** | **41.3** | **49.3** |
+
+`DR-Tulu2-4B` 在 `10` 项任务里拿下 `9` 项开源深度研究智能体最高分，总均分 `49.3`，比 `Qwen3.5-4B` 基座高出 `+18.5` 分，比最强开源基线 `Tongyi-DR 30B`（还外挂了一个 `30B` 摘要器）高出 `+9.7` 分；面对近百倍参数的 `Qwen3.5-397B-A17B`（`50.2`），总分只差 `0.9` 分，甚至在 `FS-Research`、`SEAL-0`、`GAIA` 和 `DRB-II` 四项上反超了 `GPT-5`。
+
+### 反直觉发现：训练时用较弱的 BM25，反而练出更强的真实搜索者
+
+全篇最有意思的消融实验在 6.2 节（表 2、图 5）：题目完全不变（同样的 `1,131` 道通用网页题，各跑 `400` 步），只把模拟环境里的检索引擎从词法匹配 **BM25** 换成强得多的稠密向量检索 **`Qwen3-Embedding-8B`**。
+
+| 训练后智能体（`400` 步） | BC-Plus (BM25) 准确率 | BC-Plus (Qwen3-Emb) 准确率 | 真实网页 BrowseComp 准确率 | 真实网页均搜索次数 | 真实网页放弃率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3.5-4B`（未训练） | 24.9% | 45.8% | 23.9% | 50.3 | 24.2% |
+| `π_Qwen3-Emb`（稠密检索训练） | 43.9% | **63.1%** | 22.7% | 30.3 | 17.4% |
+| **`π_BM25`（词法检索训练）** | **51.7%** | **63.1%** | **41.9%** | **57.1** | **5.4%** |
+
+放到 `Qwen3-Embedding-8B` 下测试，两个模型打成平手（都是 `63.1%`）。
+可一旦放到**真实互联网（`BrowseComp`）**，用强稠密检索练出来的 `π_Qwen3-Emb` 竟然暴跌到 `22.7%`——甚至比没训练过的 `Qwen3.5-4B` 基座（`23.9%`）还低；而用 BM25 练出来的 `π_BM25` 一举冲到 `41.9%`。
+
+原因藏在搜索行为里：`Qwen3-Embedding-8B` 对模糊查询太宽容，导致 `π_Qwen3-Emb` 学会了偷懒（到第 `400` 步每条轨迹只搜 `13.7` 次），到了真实网页一碰壁就早早放弃（平均只搜 `30.3` 次，放弃率 `17.4%`）。
+相反，BM25 对关键词很挑剔，逼着智能体不断拆线索、换词重试（第 `400` 步每条轨迹 `47.5` 次搜索）；放到真实网页时它平均搜 `57.1` 次，放弃率只有 `5.4%`，足足低了三倍。
+附录 E 给了一个具体例子（BrowseComp 第 1039 题）：`π_BM25` 辗转搜了 `53` 次终于找到答案，而 `π_Qwen3-Emb` 搜到第 `15` 次就交白卷了。
+
+## 核心概念
+
+- **DR-Anything**：把「基于源文档探索出题」与「一次性子查询抓取网页干扰项」合并的模拟环境构建流水线，用小规模本地 BM25 索引复现真实网页搜索的阻力。
+- **子查询干扰项挖掘**：顺着真实智能体每次只搜约 `2.3` 条线索的习惯，把复杂问题拆成子查询去一次性抓取前 `10` 个网页作为难负例，填进本地检索库。
+- **检索阻力诱导的韧性**：训练环境里的词法检索引擎（BM25）因为不够宽容，反而逼出更强的拆解与坚持搜索习惯，迁移到真实网页时远胜宽容的稠密检索引擎。
+- **元层级搜索技能迁移**：按「通用网页 → 科学 → 金融」依次训练时，每个阶段都同时抬升域内 `4` 项基准（`26.8 → 48.6`）和未见过的 `6` 项零样本基准（`33.4 → 49.7`）；而不给搜索工具的闭卷得分几乎没涨（`6.9 → 7.9`，对比带工具的 `31.4 → 48.8`，第 6.3 节）。
+
+## 洞见
+
+借用一个说明性的类比：训练搜索智能体有点像高原耐力训练，训练场如果太体贴，上真实赛场反而容易腿软。
+在 `DR Tulu 2` 里，本地 BM25 并不只是为了省接口费的权宜之计，它的「挑剔」恰好充当了有益阻力，迫使一个 `4B` 小模型学会把线索拆细、碰壁后改写查询，并自己用 `webterminal` 去原始网页里核对证据，而不是靠死记硬背。
+闭卷消融实验（第 6.3 节、图 7）把这一点印证得很透：`DR-Tulu2-4B` 拿掉工具后只保留了带工具得分的 `16%`（`7.9` 对 `48.8`），而 `GPT-6.1-sol` 保留了 `57%`（`37.3` 对 `65.7`）。
+当强化学习教给小模型的是「如何查」而不是「背什么」，`4B` 参数也能追近几百 B 规模的通用大模型。
+
+## 博导审稿
+
+- **「零 SFT」并不等于摆脱前沿大模型。**
+  虽然学生模型本身没有做教师轨迹蒸馏，但搭建 `DR-Anything` 环境的幕后大量依赖了闭源与超大模型（用 `GPT-4.1`、`GPT-5.4-mini`、`GPT-6-sol`、`GPT-4o` 做探索、出题、写评分细则和拆子查询），RL 训练期间还用 `Qwen3.8-27B` 当裁判（附录 F–G）。
+  这套方案省掉的是训练时的实时网页搜索与学生 SFT，而非数据构建与判分侧的大模型算力。
+- **跨模型评测口径存在值得留意的限制。**
+  多项真实网页基准依赖 LLM 裁判（例如 GAIA 与 DSQA 用 `GPT-4.1`，HLE 用 `GPT-6.1-sol`，附录 A）；同时作者在第 5.1 节坦承，为了统一比较关掉了部分基线原本自带的上下文压缩/丢弃策略，因此某些对比系统在各自原生脚手架下或许能拿到更高分数。
+- **阶段顺序未做消融，且只测了单一基座规模。**
+  论文只在 `Qwen3.5-4B` 一个模型、三个领域上验证了「通用网页 → 科学 → 金融」这一固定串行顺序，没有对照多任务混合 RL、调换领域顺序，或更大参数学生的表现。
+- **静态快照覆盖不了动态网页生态。**
+  本地语料冻结了某一时刻的网页切片，因此在训练阶段无法直接锻炼智能体处理突发时效信息、登录墙或强交互网页的能力。
+
+## 启发
+
+- **在扩规模跑智能体 RL 之前，先建带干扰项的本地 BM25 沙盒。**
+  花十几美元做一次性子查询抓取并本地跑 BM25，就能同时摘掉 P95 长尾等待和接口限流两颗钉子，且不会把真实网页效果训歪。
+- **别想当然把 RL 训练里的 BM25 换成更强的向量检索。**
+  在升级训练检索引擎前一定要测下游真实迁移：过于宽容的稠密检索可能把智能体惯出「查不到就放弃」的毛病，让真实网页准确率直接腰斩。
+- **给小模型配命令行式文档工具，胜过外挂一个笨重的摘要大模型。**
+  用 `webterminal`（`grep` / `head` / `sed`）取代单独的 `30B` 网页摘要模型，既大幅砍掉推理开销，又让 `4B` 模型直接接触一手原文证据。
+- **事实题 RL 裁判要做「先抽取、再比对」防刷分。**
+  把最终答案先独立抽出来再与真值核对，能有效堵住智能体在结尾罗列多个候选答案来骗取二值奖励的漏洞。
+
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.02821; sha256: f8d49c2e24f1f8a6e1283b560d858b0905032ef09ed262ea74e24df7ee372b2f; complete untruncated HTML (Abstract, Sections 1-7, Appendices A-I); Figures 2 and 3 downloaded and visually inspected. */}
