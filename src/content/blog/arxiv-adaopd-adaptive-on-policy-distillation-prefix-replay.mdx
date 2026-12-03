@@ -1,0 +1,223 @@
+---
+title:
+  en: "AdaOPD: Reweighting Histories and Tokens in Agent Distillation"
+  zh: "多轮蒸馏：历史看学生，词元看老师"
+description:
+  en: "Prefix replay speeds up multi-turn agent distillation by reusing recorded teacher trajectories, but stitches a teacher-written history to a student-written current turn. AdaOPD derives two opposite likelihood-ratio weights from one KL projection—sampling histories closer to the student and weighting token losses where the teacher finds the student's prefix plausible—reaching 58.7% macro accuracy across six math benchmarks while cutting estimated rollout time by 75%."
+  zh: "前缀回放借用老师录好的多轮轨迹替智能体蒸馏省去实时工具调用，却把老师写的历史和学生写的当前轮缝在了一起。AdaOPD用一次KL投影导出两个反向似然比：历史采样向学生常走的路径倾斜，词元监督向老师认可的前缀倾斜；在六项数学基准上均分达58.7%，并将估算的每步采样耗时降低75%。"
+date: 2026-12-03T08:07:00+08:00
+paperDate: 2026-11-30
+tags: ["arxiv", "ai", "cs.LG", "cs.AI", "distillation", "agents", "reinforcement-learning", "llm-training"]
+image: "/arxiv-visuals/arxiv-adaopd-adaptive-on-policy-distillation-prefix-replay.png"
+---
+
+:::en
+**Paper**: [2612.00078](https://arxiv.org/abs/2612.00078) — AdaOPD: Multi-Turn Adaptive On-Policy Distillation of LLM Agents with Prefix Replay
+**Authors**: Xiaolin Zhou, Jinbo Liu, Zheng Luo, Xiyang Hu
+**Categories**: cs.LG, cs.AI
+**Reading scope**: Complete untruncated original arXiv HTML (Abstract, Sections 1–5, Algorithm 1, Impact Statement, and References); Figures 1 and 2 were read through their captions and accompanying text rather than visually inspected. This is a source-based reading, without independent peer review, a code/data audit, or experiment reproduction.
+
+## The Problem
+
+Picture an illustrative multi-turn math agent solving a competition problem with a Python interpreter: on Turn 1 it writes a script and reads the numeric output; on Turn 2 it checks an edge case in Python; on Turn 3 it writes the final answer. Now suppose you want to distill a strong `30B` teacher agent into a faster `8B` student without losing tool-use accuracy. Training the student strictly on static teacher transcripts leaves it exposed to compounding mistakes once it steps off the teacher's path at test time. **Online on-policy distillation (OPD)** fixes that by letting the student generate its own trajectories and querying the teacher at every token—but for multi-turn agents, every update has to execute live tool calls in an environment, turning rollout latency into the main bottleneck.
+
+**Prefix replay (ReOPD)** avoids live environment calls by reusing a fixed pool of recorded teacher trajectories: sample a past history up to Turn `t-1` (complete with its recorded Python outputs), let the student generate *only* Turn `t`, and score each student token with the teacher. That cuts rollout time dramatically, yet it leaves an awkward seam right in the middle of every training context. Each prediction state joins **two segments written by different policies**:
+
+1. The **replayed history** came from the teacher, so it may represent a reasoning path the student would rarely reach on its own. ReOPD only applies a fixed geometric turn-depth decay and treats all histories at the same turn equally.
+2. The **tokens generated so far in the current turn** came from the student, so by the middle or end of a long turn the student may have drifted into wording the teacher considers unlikely, making the teacher's next-token supervision noisier at later positions.
+
+**AdaOPD** resolves both sides of this seam inside one mathematical formulation: it reweights *which* recorded histories get replayed toward the student, and *how strongly* each token position gets supervised toward the teacher—without adding any live environment execution.
+
+## The Explanation
+
+### One projection, two weights pointing in opposite directions
+
+At any fixed task, turn, and token position inside the current turn, AdaOPD considers three state distributions over the pair *(recorded history, tokens generated so far in the current turn)* (Section 3.2):
+
+- **Full student execution (`P_S`):** both the history and the current-turn prefix come from the student.
+- **Full teacher execution (`P_T`):** both segments come from the teacher.
+- **Prefix replay (`Q`):** the history comes from the teacher, while the current-turn prefix comes from the student.
+
+Rather than inventing separate heuristics for sampling and loss weighting, the authors choose a target supervision distribution by minimizing a weighted sum of KL divergences to `P_S`, `P_T`, and `Q` (controlled by overall shift strength `η` and balance `γ`). Dividing that closed-form solution by the replay distribution `Q` splits cleanly into **two multiplicative likelihood ratios pointing in opposite directions**:
+
+1. **History weight (student ÷ teacher on recorded teacher actions):** It compares how probable the recorded teacher actions up to Turn `t-1` are under the student versus under the teacher. Because both policies condition on the same recorded environment outputs under shared dynamics, environment probabilities cancel out cleanly (Section 3.3). Histories more compatible with the student receive higher replay sampling probability (`q_a`), tempered by exponent `α_h = ηγ` and clipped to `[-c_a, c_a]` in log space so extreme trajectories cannot dominate a batch.
+2. **Token-prefix weight (teacher ÷ student on the student's *preceding* tokens):** Inside Turn `t`, the weight applied to the reverse-KL loss at token position `j` compares how probable the student's already-generated prefix (`tokens 1..j-1`) is under the teacher versus under the student, tempered by `α_t = η(1-γ)` and clipped to `[-c_b, c_b]`.
+
+Two subtle design choices make the token weight work smoothly in practice (Sections 3.3–3.4, Algorithm 1). First, position `j`'s weight depends strictly on tokens *before* `j` (detached via stop-gradient), so the very first token where the student disagrees with the teacher still receives full supervision rather than suppressing its own correction. Second, AdaOPD accumulates the **signed** running log-ratio sum and clips only when forming the weight—unlike methods that accumulate unsigned absolute discrepancies—so if the student recovers and writes tokens the teacher favors, subsequent supervision weights can climb back up.
+
+Operationally, the token weights add **zero extra forward passes** because they reuse the student log probabilities saved during generation and the teacher log probabilities already needed for distillation. History scoring requires only one teacher-forced pass over the pool (teacher scores are cached once and reusable across students; student scores can be refreshed every `K` updates).
+
+### Benchmark accuracy, truncation, and compute
+
+The authors benchmark AdaOPD against ReOPD in the exact same training pipeline, code, hardware, seed, and released `N = 54,706`-record teacher pool (`Qwen3-30B-A3B-Instruct` distilled into cold-started `Qwen3-8B` on `6.4K` DAPO math prompts with a Python interpreter; Section 4.1). Both run `120` updates (`256` records per batch, `lr = 1e-6`, `J_max = 8,192` tokens, no live tool calls during distillation). AdaOPD uses `η = 0.005`, `γ = 0.5` (`α_h = α_t = 0.0025`, `c_a = c_b = 3`) chosen on a prior `8B → 4B` validation sweep without retuning for `30B → 8B`, and computes history weights once from the initial student (`K ≥ U`).
+
+Table 1 reports test accuracy at `100` updates (where ReOPD's validation accuracy peaks), alongside published reference numbers from Liao et al. (2026) for `Base`, `Cold Start`, and live online `OPD`:
+
+| Method (`Qwen3-30B-A3B` → `Qwen3-8B`) | AIME24 | AIME25 | AMC23 | Minerva | Olympiad | MATH500 | Macro Avg. |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base (`Qwen3-8B`, published) | 21.3 | 11.3 | 43.1 | 37.2 | 34.4 | 64.8 | 35.3 |
+| Cold Start (published) | 23.9 | 19.6 | 67.8 | 38.6 | 49.0 | 82.0 | 46.8 |
+| Online OPD (published) | 40.8 | 29.2 | 77.8 | 45.1 | 56.9 | 89.0 | 56.5 |
+| ReOPD (matched pipeline, 100 updates) | 40.8 | 33.8 | **83.4** | 42.5 | 55.6 | 88.1 | 57.4 |
+| **AdaOPD** (matched pipeline, 100 updates) | **44.2** | **36.3** | 82.2 | 44.0 | 56.2 | **89.2** | **58.7** |
+
+AdaOPD reaches **`58.7%`** macro-average accuracy (`+1.3` percentage points over ReOPD at `100` updates, `+2.2` points over the published online OPD score), outperforming ReOPD on five of six benchmarks (trailing only on `AMC23`, `82.2%` vs. `83.4%`) and maintaining a `+1.3` to `+1.8` point lead at every checked checkpoint (`60`, `100`, `140`, and `200` updates; Section 1 and Section 4.2).
+
+A revealing side finding shows up in generation length: at `100` updates, the average share of test solutions truncated at the evaluation budget drops from **`15.2%`** under ReOPD to **`10.2%`** under AdaOPD, falling on all six benchmarks—with `AIME24` and `AIME25` showing both the largest truncation drops and the largest accuracy gains (`+3.4` and `+2.5` points over ReOPD).
+
+On an 8-GPU node, rollout plus teacher scoring takes `163 s` per update for AdaOPD versus `161 s` for ReOPD (full update `293 s` vs. `299 s`; Section 4.2, Figure 2). One-time pool scoring adds `1,226 s` for the teacher and `638 s` for the initial student. Even counting that upfront scoring, AdaOPD hits `60.3%` validation accuracy after `80` updates (`49.9` GPU-hours), beating ReOPD's `59.8%` peak at `100` updates (`60.7` GPU-hours), and cuts rollout time per update by an estimated **`75%`** versus fully online OPD.
+
+### What the weights actually do inside the pool
+
+The paper's own diagnostics (Section 4.2) uncover how sharply these tiny exponents (`0.0025`) reshape training because log ratios sum across hundreds to thousands of tokens:
+
+- **History sampling strongly favors shallow and short histories:** Turn-1 records (empty history) make up `50%` of ReOPD's already depth-decayed pool (`κ = 0.6`) yet absorb **`70%`** of AdaOPD's sampling probability. Within Turns 2–4, the history log-ratio correlates at **Spearman `-0.92` to `-0.91`** with character length—among Turn-2 records, the shortest quintile gets `1.7×` uniform weight while the longest gets `0.15×`. Over training, AdaOPD visits `~30.8K` distinct records versus `51.2K` for ReOPD (relative effective sample size `0.82`; `4.9%` of log weights hit the `-3` clip).
+- **Token weighting concentrates supervision early in each turn:** Mean token weight falls from **`0.74`** in the first tenth of a generated action to **`0.12`** in the final tenth, yielding a per-batch relative effective sample size of `0.45`.
+
+## Core Concepts
+
+**Two-source seam in prefix replay.** Every replayed state fuses a teacher-generated history with a student-generated current turn. Because the two segments originate from different policies, correcting them requires ratios in opposite directions: *student ÷ teacher* on the history (to replay contexts the student can realistically encounter) and *teacher ÷ student* on the current-turn prefix (to trust teacher feedback most when the student hasn't wandered far off-distribution).
+
+**Causal, signed prefix weighting.** Weighting token `j` strictly by tokens `1..j-1` ensures the teacher still penalizes the student at the exact position where an error first appears, while keeping the running sum signed allows later teacher-aligned tokens to lift weights back up instead of permanently decaying supervision to zero.
+
+**Length coupling of cumulative log ratios.** Because `L_out` and `L_in` sum per-token log ratios across entire histories or turns, unnormalized sums naturally grow more negative on longer sequences (`ρ = -0.91` to `-0.92` with history length). Tempering (`0.0025`) and clipping (`±3`) keep effective sample sizes healthy (`0.82` and `0.45`), while inherently biasing supervision toward shorter histories and earlier turn tokens.
+
+## The Insight
+
+When distilling multi-turn agents from a fixed replay pool, uniform sampling and uniform per-token losses treat every replayed state as equally trustworthy—even though long teacher histories may be unreachable by the student and late student tokens may be off-distribution for the teacher. Pairing student-aligned history sampling with teacher-aligned prefix weighting from a single KL projection yields cleaner supervision and noticeably fewer budget-truncated rollouts at virtually the same per-step cost as standard prefix replay.
+
+## A Critical Reading
+
+The derivation is clean, the comparison against ReOPD controls tightly for pipeline, checkpoints, replay pool, hardware, and hyperparameters (`η, γ` transferred from a smaller `8B → 4B` sweep rather than tuned on the headline pair), and the authors honestly report diagnostic correlations and pool-coverage statistics rather than hiding them. I have not independently audited the code (announced as forthcoming) or raw evaluation logs.
+
+Several important gaps remain in the evidence:
+
+- **No component ablation:** Section 4 never isolates adaptive history sampling alone versus adaptive token weighting alone—nor compares AdaOPD against a simple length-based history filter, even though `L_out` correlates `-0.91` to `-0.92` with character length and shifts Turn-1 share from `50%` to `70%`. We therefore cannot yet tell how much of the `+1.3` point gain comes from semantic policy compatibility versus shorter-history / earlier-token focus.
+- **No mid-training refresh tested:** Although Algorithm 1 defines periodic refreshes every `K` updates, every experiment in Section 4 computed history weights once from the initial cold-start student (`K ≥ U`). Whether refreshing the history sampler as the student improves helps or adds variance remains untested.
+- **Single domain, single model pair, single seed, and estimated online baseline:** All headline results evaluate one model pair (`Qwen3-30B-A3B → Qwen3-8B`) in one domain (Python math) without multi-seed confidence intervals. Live online OPD was not re-run in this pipeline—its `56.5%` accuracy comes from Liao et al.'s published run, and the `75%` rollout-time reduction is an estimate scaled from Liao et al.'s `169 s vs. 40 s` ratio on a smaller `8B → 4B` H100 setup (Figure 2 caption).
+- **Approximate density ratios on multi-checkpoint pools:** Because the released pool combines trajectories from multiple GRPO teacher checkpoints, scoring against the final teacher yields heuristic compatibility weights rather than exact importance-sampling corrections (explicitly noted in Section 3.1).
+
+## What You Can Use
+
+If you distill multi-turn tool-using agents from a recorded teacher trajectory pool (prefix replay) to avoid expensive live sandboxes:
+
+1. **Add causal, signed token-prefix weighting first—it is essentially free.** You already have the student and teacher token log probabilities during distillation; tracking their cumulative signed difference (tempered by a small exponent like `0.0025` and clipped to `±3`) focuses teacher KL on early, on-distribution tokens without extra model passes, and directly correlates with reduced output truncation in this benchmark.
+2. **Test one-time pool scoring before building complex refresh loops.** A single initial teacher-forced pass over the replay pool (`~30` minutes total for `54.7K` records on 8 GPUs) was enough to beat uniform replay across `60–200` updates and cut total GPU-hours to reach peak validation accuracy (`49.9` vs. `60.7` GPU-hours)—and teacher log probabilities can be cached and reused across multiple student sizes.
+3. **Monitor effective sample size, turn distribution, and truncation rate.** Because cumulative log ratios naturally downweight long histories (`ρ ≈ -0.92`), log your replay pool's ESS and distinct-record coverage so overly aggressive exponents do not collapse multi-turn training into Turn-1-only distillation.
+
+These are practical transfers from the paper's Python-math benchmark, not reproduced guarantees for open-ended web or coding agents.
+:::
+
+:::zh
+**论文**: [2612.00078](https://arxiv.org/abs/2612.00078) — AdaOPD: Multi-Turn Adaptive On-Policy Distillation of LLM Agents with Prefix Replay
+**作者**: Xiaolin Zhou、Jinbo Liu、Zheng Luo、Xiyang Hu
+**分类**: cs.LG、cs.AI
+**阅读范围**: 原始 arXiv HTML 全文（摘要、第1—5节、Algorithm 1、影响声明与参考文献），未截取文字；原图1与图2未查看图像本体，仅据图注与正文数据解读。
+本文据原文解读，没有独立同行评审、代码与数据审计或实验复现。
+
+## 问题
+
+先设一个贴合论文场景的教学例子：一个会调用Python解释器的多轮数学智能体在解竞赛题——第1轮写代码拿回数值结果，第2轮根据报错或输出调整脚本，第3轮整理最终答案。
+如果想把强大的 `30B` 老师模型蒸馏到更快的 `8B` 学生模型上，只拿老师静态轨迹做监督微调有个老毛病：一旦学生在推理时偏离老师轨道，错误就会滚雪球。
+**在线同策略蒸馏（Online OPD）**改让学生自己采样、再由老师逐词元打分，效果虽好，但到了多轮智能体上，每次参数更新都必须实时跑代码解释器或搜索环境，交互耗时直接卡死训练吞吐。
+
+前作**前缀回放（ReOPD）**绕开了实时环境交互：直接从老师以前跑好的轨迹池里抽一段历史（第 `1` 到 `t-1` 轮动作及录好的Python输出），只让学生现场续写第 `t` 轮，再让老师逐词元给出反馈。
+这把采样时间砍掉一大截，却在每条训练样本正中间留下了一道**拼接缝**：每个预测上下文都由**两个不同策略写出的片段**拼在一起——
+
+1. **回放的历史**是老师走出来的，学生自己部署时可能几乎走不到那种状态；ReOPD只按轮次深度做固定衰减，同轮次的所有历史一视同仁。
+2. **当前轮已经生成的词元**是学生自己写出来的，写到中后段时学生可能已跑偏到老师觉得很低概率的表达上，导致老师在后续位置给出的下一步反馈噪声变大。
+
+**AdaOPD**用同一个数学框架同时缝合这两处错配：既自适应决定**该多抽哪些历史来回放**，又自适应决定**当前轮每个词元该给老师反馈多大权重**，而且全程依然不需要实时环境交互。
+
+## 翻译
+
+### 一次投影，推出两个方向相反的似然比
+
+对给定的题目、轮次与当前轮词元位置，AdaOPD把三种状态分布摆到同一张桌子上（第3.2节），每个状态由“历史轨迹 + 当前轮已生成前缀”组成：
+
+- **完整学生执行（`P_S`）：** 历史和当前轮前缀都由学生生成。
+- **完整老师执行（`P_T`）：** 两段都由老师生成。
+- **前缀回放（`Q`）：** 历史来自老师，当前轮前缀来自学生。
+
+作者没有分别拍脑袋设计启发式规则，而是直接求解一个目标监督分布，使它到 `P_S`、`P_T`、`Q` 三者的加权KL散度之和最小（由总偏移强度 `η` 与两段配比 `γ` 控制）。
+把解析解除以回放分布 `Q`，它恰好干净地拆成**两个方向完全相反的似然比因子**：
+
+1. **历史权重（学生 ÷ 老师，算在录好的老师动作上）：** 比较前 `t-1` 轮老师动作在学生与老师下的似然比。在相同环境动态下，录好的环境观测概率在分子分母里正好消掉（第3.3节）。越贴近学生自身行为的历史，被抽中回放的概率 `q_a` 越高；对数比经指数 `α_h = ηγ` 缓和并裁剪到 `[-c_a, c_a]`，防止极端轨迹垄断批次。
+2. **词元前缀权重（老师 ÷ 学生，算在学生当前轮*前面*的词元上）：** 第 `j` 个词元的反向KL损失乘上一个权重，比较学生已经写出的前 `j-1` 个词元在老师与学生下的似然比，同样经 `α_t = η(1-γ)` 缓和并裁剪到 `[-c_b, c_b]`。
+
+词元权重里有两个很巧的设计（第3.3—3.4节、Algorithm 1）。
+第一，位置 `j` 的权重只看 `j` *之前*的词元（并用 stop-gradient 截断梯度），所以学生第一次写偏的那个词元本身仍受完整监督，不会把纠错信号提前压掉。
+第二，它累计的是**带正负号**的对数似然比，只在算最终权重时做裁剪——不像只累加绝对差异的方法那样一路衰减——如果学生后面拐回老师认可的写法，后续词元的监督权重还能重新回升。
+
+算力账也很省：词元权重直接复用生成时的学生对数概率和蒸馏必需的老师打分，**零额外前向开销**；历史权重只需对轨迹池做一次教师强制前向打分（老师打分缓存一次还能跨不同学生复用，学生打分可按需每 `K` 步刷新）。
+
+### 基准成绩、截断率与算力开销
+
+作者在完全相同的代码、硬件、随机种子与公开的 `N = 54,706` 条老师轨迹池上，拿AdaOPD与ReOPD正面对比（用带Python解释器的 `6.4K` 条DAPO数学题，将经冷启动+GRPO训练的 `Qwen3-30B-A3B-Instruct` 蒸馏到冷启动后的 `Qwen3-8B`；第4.1节）。
+两者都跑 `120` 次更新（批大小 `256`，学习率 `10^-6`，单轮上限 `8,192` 词元，训练全程不调用实时工具）。
+AdaOPD的 `η = 0.005`、`γ = 0.5`（即 `α_h = α_t = 0.0025`、`c_a = c_b = 3`）是在更小的 `8B → 4B` 验证扫描里选好、未针对 `30B → 8B` 重新调参的，且历史权重仅用初始学生算了一次（`K ≥ U`）。
+
+表1给出 `100` 次更新（ReOPD验证峰值）时六项数学基准的准确率，并附带Liao等（2026）报告的基座、冷启动与在线OPD参考成绩：
+
+| 方法（`Qwen3-30B-A3B` → `Qwen3-8B`） | AIME24 | AIME25 | AMC23 | Minerva | Olympiad | MATH500 | 宏平均（%） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base（`Qwen3-8B`，原论文报告） | 21.3 | 11.3 | 43.1 | 37.2 | 34.4 | 64.8 | 35.3 |
+| Cold Start（原论文报告） | 23.9 | 19.6 | 67.8 | 38.6 | 49.0 | 82.0 | 46.8 |
+| Online OPD（原论文报告） | 40.8 | 29.2 | 77.8 | 45.1 | 56.9 | 89.0 | 56.5 |
+| ReOPD（同流水线，100步） | 40.8 | 33.8 | **83.4** | 42.5 | 55.6 | 88.1 | 57.4 |
+| **AdaOPD**（同流水线，100步） | **44.2** | **36.3** | 82.2 | 44.0 | 56.2 | **89.2** | **58.7** |
+
+AdaOPD在六项基准上拿到 **`58.7%`** 宏平均准确率（比同配置ReOPD高 `+1.3` 个百分点，比已发表的在线OPD高 `+2.2` 个百分点），在六项里赢下五项（仅 `AMC23` 略低于ReOPD，`82.2%` 对 `83.4%`）；在 `60`、`100`、`140`、`200` 步四个对齐检查点上均稳定领先ReOPD `1.3` 至 `1.8` 个百分点（第1、4.2节）。
+
+一个很说明问题的副发现是**截断率下降**：在 `100` 步时，测试集触及输出预算上限的样本均值从ReOPD的 **`15.2%`** 降到AdaOPD的 **`10.2%`**，六个基准无一例外全部下降，且截断降幅最大的 `AIME24` 和 `AIME25` 恰好也是准确率涨幅最大的两项（分别高出ReOPD `+3.4` 和 `+2.5` 个百分点）。
+
+算力方面，在单机8卡节点上，AdaOPD与ReOPD每步生成加老师打分几乎持平（`163` 秒对 `161` 秒；完整一步 `293` 秒对 `299` 秒；第4.2节、图2）。
+AdaOPD只多出两次一次性轨迹池打分（老师 `1,226` 秒、初始学生 `638` 秒）。
+把这笔一次性开销全算进去，AdaOPD在 `80` 步（`49.9` GPU小时）就达到 `60.3%` 验证准确率，超过ReOPD在 `100` 步（`60.7` GPU小时）的峰值 `59.8%`；相对全在线OPD，每步采样耗时估算降低 **`75%`**。
+
+### 权重在轨迹池里到底改了什么
+
+论文第4.2节的诊断数据非常坦诚，直接揭示了即便指数小到 `0.0025`，累计几百上千个词元的对数似然比仍会大幅重塑采样：
+
+- **历史采样强烈偏向浅轮次与短历史：** 首轮无历史记录原本占池子 `50%`（该池已经过 `κ = 0.6` 几何深度衰减），在AdaOPD里拿走了 **`70%`** 的采样概率。在第2到第4轮内部，历史对数比 `L_out` 与历史字符长度的 **Spearman相关高达 `-0.92` 到 `-0.91`**——在第2轮里，最短五分之一记录拿到均匀概率的 `1.7` 倍，最长五分之一只剩 `0.15` 倍。全程下来，AdaOPD抽到约 `30.8K` 条不重复记录，低于ReOPD的 `51.2K`（历史相对有效样本量 `0.82`，`4.9%` 触及 `-3` 下限）。
+- **词元权重把监督压向每轮前段：** 单轮动作前十分之一位置的平均词元权重为 **`0.74`**，到最后十分之一降到 **`0.12`**，每批相对有效样本量为 `0.45`。
+
+## 核心概念
+
+**前缀回放里的双源拼接缝。** 每条回放状态把老师写的历史和学生写的当前轮缝在一起。
+两段作者不同，纠偏方向正好相反：历史上算*学生÷老师*（挑学生走得到的上下文），当前轮前缀上算*老师÷学生*（只在学生还没偏离太远时重押老师反馈）。
+
+**因果、带符号的前缀加权。** 第 `j` 位的权重严格只看 `1..j-1` 位，保证学生第一次犯错的位置吃满纠错梯度；保留符号累加则允许学生后半段写回正轨时权重重新抬升，避免把长回复后段一棍子打死。
+
+**累计对数比与长度的天然耦合。** 由于 `L_out` 和 `L_in` 沿整段历史或整轮词元求和，更长的序列天然累积出更负的对数比（与历史长度相关 `-0.91` 至 `-0.92`）。
+靠极小指数（`0.0025`）和 `±3` 裁剪才保住有效样本量（`0.82` 与 `0.45`），但这也天然带有偏爱短历史、重前段词元的倾向。
+
+## 洞见
+
+从固定老师轨迹池蒸馏多轮智能体时，均匀回放和均匀词元损失把每条拼接上下文当成同等可信——忽略了学生走不到的深层老师历史，以及学生写偏后老师反馈变噪的后段词元。
+用一次KL投影把“向学生靠拢的历史采样”和“向老师靠拢的前缀加权”统一起来，几乎不增加单步耗时，就能在数学工具推理上拿到更高准确率、更少超长截断和更低的达峰GPU小时。
+
+## 博导审稿
+
+这篇论文的推导干净克制，与ReOPD的对照把代码、起止模型、轨迹池和硬件全锁齐了，超参（`η, γ`）也跨模型对从 `8B → 4B` 直接迁来没做针对性调参，而且大方公布了相关系数、覆盖记录数和有效样本量等诊断。
+本文未独立审计其尚未公开的代码库或原始评测日志。
+
+但现有证据仍留下几处明显缺口，读结论时必须带上边界：
+
+- **缺少组件消融：** 第4节没有把“只开历史采样”和“只开词元加权”拆开测，也没和“单纯按长度偏置采样短历史”作对比——而诊断里 `L_out` 与历史长度相关高达 `-0.91` 到 `-0.92`，且首轮占比从 `50%` 升到 `70%`。因此目前分不清 `+1.3` 个百分点增益里，有多少来自语义策略对齐，有多少仅仅来自少抽长历史和少监督尾段词元。
+- **动态刷新并未实测：** 虽然Algorithm 1写了每 `K` 步刷新学生历史打分，第4节全部实验都只用初始冷启动学生算了一次（`K ≥ U`）。训练中途刷新到底更准还是引入波动，目前还是未知数。
+- **单一任务、单一模型对、单次运行与估算的在线耗时：** 全部主结果只在Python数学单一领域、一对模型（`Qwen3-30B-A3B → Qwen3-8B`）上跑了一轮，没有多种子方差或置信区间。在线OPD的 `56.5%` 成绩直接引自Liao等原文，`75%` 的采样提速则是按Liao等在另一对小模型（`8B → 4B`、8张H100）上测得的 `169秒 vs 40秒` 比例换算估算出来的（图2图注）。
+- **多检查点轨迹池上的近似性：** 公开轨迹池混有多个GRPO老师检查点的样本，只拿最终老师算似然比得到的是启发式兼容性权重，而非严格的重要性采样修正（第3.1节已如实说明）。
+
+## 启发
+
+如果你正在用前缀回放蒸馏多轮工具智能体，想省下昂贵的在线沙盒交互，三条经验可以直接上手试：
+
+1. **先加因果带符号的词元前缀加权——几乎零成本。** 生成和蒸馏本来就要算学生和老师的词元对数概率，直接顺手累减（取约 `0.0025` 小指数并裁剪到 `±3`）就能把梯度集中在老师更认可的前段前缀上，在这套数学基准上还顺带压低了输出截断率。
+2. **先跑一次性静态池打分，别急着写复杂的在线刷新调度。** 对 `5.47` 万条记录做一次离线前向打分（8卡合计约30分钟，且老师打分还能跨学生复用），就已经在 `60—200` 步全线超过均匀回放，并把达到验证峰值的GPU小时从 `60.7` 降到 `49.9`。
+3. **盯紧有效样本量（ESS）、轮次占比与截断率。** 因为累计对数比天然偏爱短历史（`ρ ≈ -0.92`），调指数时一定要监控池子的不重复采样覆盖数和深轮次占比，防止指数过大把多轮蒸馏退化成只练第1轮。
+
+以上是从Python数学基准提炼的工程迁移建议，不等同于开放式网页或编程智能体上的现成保证。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.00078; sha256: 72bace2b2c8ef862edc09c3599c47ea5c0416951bf8e3aa381d5b5bfbb8e6b31; Complete untruncated original HTML extraction (Abstract, Sections 1-5, Algorithm 1, Impact Statement, References); Figures 1 and 2 read via captions and prose rather than visually inspected; multi-turn Python math agent opening is labeled illustrative; Table 1 (100 updates, 6 benchmarks), truncation rates (15.2% vs 10.2%), ESS/length-correlation diagnostics (rho=-0.91 to -0.92, Turn-1 50%->70%), and GPU-hour/estimated-75%-savings figures verified from source; missing ablation, no K-refresh tested, single seed/domain, published OPD reference, and scaled rollout-time estimate preserved; author source/readability checks only, no independent peer review, code/data audit or experiment reproduction. */}
