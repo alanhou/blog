@@ -1,0 +1,193 @@
+---
+title:
+  en: "The Inactivity Shortcut: Why Physics Rewards Prefer Frozen Blurry Videos"
+  zh: "越糊越不动，视频物理分反倒更高"
+description:
+  en: "When scaling video generation at test time with Best-of-N selection, both the V-JEPA 2 world-model reward (WMReward) and the PhysicsIQ benchmark fall for an inactivity shortcut: blurred or motionless videos score higher simply because nothing moves to violate physics. Zhu et al. fix the metric's empty-mask credit (PhysicsIQ*) and add a training-free Motion-Texture Reward (MTR) screen before WMReward, restoring positive scaling from N=4 to N=16, transferring unchanged to VideoPhy, and beating WMReward in blind human A/B tests across all five settings—though motion/texture heuristics remain sensitive to heavy camera motion."
+  zh: "在视频生成的测试时 Best-of-N 缩放中，基于 V-JEPA 2 的世界模型奖励 WMReward 与主流物理基准 PhysicsIQ 双双落入「静止捷径」：画面越糊、动得越少，得分反而越高。本文去掉评测指标中双空运动掩码的满分奖励（PhysicsIQ*），并在 WMReward 前加上免训练的运动—纹理筛选规则（MTR），在三款主生成器上恢复随候选池扩大的正向收益、免调参迁移到 VideoPhy 并在全部五组盲评人工对比中胜过 WMReward——但运动与纹理统计在剧烈镜头移动或外观突变场景下仍有限制。"
+date: 2026-12-05T08:06:00+08:00
+paperDate: 2026-12-02
+tags: ["arxiv", "ai", "cs.CV", "video-generation", "world-models", "inference-time-scaling", "physics"]
+image: "/arxiv-visuals/arxiv-inactivity-shortcut-video-physics-rewards.png"
+---
+
+:::en
+**Paper**: [2612.04640](https://arxiv.org/abs/2612.04640) — The Inactivity Shortcut: Improving Physics Rewards and Metrics in Inference-Time Scaling for Video Generation
+**Authors**: Hebao Zhu, Xun Lyu, Pu Ren, Dongxia Wu
+**Categories**: cs.CV
+**Reading scope**: Complete untruncated original arXiv HTML (Abstract, Sections 1–6, Limitations, Acknowledgements, References, Tables 1–12, and Appendices A–D); Figures 1, 2, and 4 were downloaded and visually inspected, with Figures 1 and 2 reproduced below, while vector plots (Figures 3 and 5) were read through their captions and accompanying prose/tables. This is a source-based reading without independent peer review or code reproduction.
+
+## The Problem
+
+Watch a pretrained video diffusion model (`Wan2.1-14B`) denoise a 5-second clip of a painted blue teapot rotating on a turntable (Figure 1a, Section 5.2). At **denoising step 0**, the model's clean-video estimate is little more than a blurry, nearly frozen smudge—the posterior average over many possible futures. By **step 39**, the final output commits to a crisp, sharply textured blue floral teapot rotating smoothly across frames.
+
+Now score both clips with two standard tools used for physics-guided **best-of-N (BoN)** inference-time scaling—where a frozen video generator samples `N` candidate videos and a reward model picks the most physically plausible one:
+
+- **WMReward** (based on `V-JEPA 2` future-frame prediction error) gives the blurry step-0 smudge **0.5940**, beating the crisp step-39 video at **0.5697**. Across all `198` PhysicsIQ test inputs, `WMReward` ranks the step-0 smudge highest among `{0, 13, 26, 39}` on **141 of 198 inputs (71.2%)**!
+- **PhysicsIQ** (the benchmark comparing generated continuations against real physical experiment recordings) scores the blurry smudge **57.12**, crushing the sharp final video at **40.78**.
+
+![The Inactivity Shortcut Figure 1: Denoising step 0 smudge vs sharp step 39 teapot, and PhysicsIQ* bar comparison across CogVideoX, Wan2.1, and MAGI-1](/arxiv-visuals/arxiv-inactivity-shortcut-video-physics-rewards/figure1_new.png)
+*Figure 1 (from the paper): (a) Both WMReward and original PhysicsIQ prefer the blurred, smeared step-0 denoising estimate over the sharp final rotating teapot at step 39. (b) Under the corrected PhysicsIQ* metric (N = 16), MTR is the only selection rule that beats uniform sampling across all three generators.*
+
+That paradox exposes what Zhu et al. call **the inactivity shortcut**: when a video moves less or blurs away fine detail, it becomes trivially easy for a world model to predict—and simultaneously collects unearned points from the benchmark meant to audit it. Even worse, these two flaws reinforce each other: when `WMReward` picks from 4 completed videos per input, it slashes detected motion area by **51.6%** (from `3.76%` down to `1.82%`, reducing motion on `93%` of inputs), yet original PhysicsIQ's spatiotemporal IoU *rises* from `0.08886` to `0.13934`—with **98.5%** of that apparent gain coming from frames where *nothing moves* (Section 5.2).
+
+## The Explanation
+
+The authors show that the shortcut arises from two separate bugs—one inside the evaluation metric and one inside the selection reward—and fix both directly without retraining any video model or world model (Section 4, Figure 2).
+
+![The Inactivity Shortcut Figure 2: Overview of Motion-Texture Reward (MTR) screening and PhysicsIQ* metric revision](/arxiv-visuals/arxiv-inactivity-shortcut-video-physics-rewards/main_method.png)
+*Figure 2 (from the paper): (a) MTR screens candidates for sufficient relative motion and patch-level texture retention (relaxing both thresholds together if fewer than K pass) before ranking survivors with V-JEPA 2 WMReward. (b) PhysicsIQ* removes full credit for jointly empty motion masks from ST IoU and recomputes dataset normalization.*
+
+### Fix 1: Removing free credit for stillness (`PhysicsIQ*`)
+
+Original `PhysicsIQ` scores temporal motion alignment via **Spatiotemporal IoU (`ST IoU`)**, averaging per-frame overlap between binary motion masks of the generated video and a real recording across `T = 80` frames. Whenever *neither* video has detected motion at frame `t`, the original formula assigns a perfect **1.0** (`Equation 2` & `Equation 5`).
+
+On the step-0 teapot probe, those jointly empty masks (`p_00`) account for **94.24%** of `ST IoU`, inflating step 0 by `+10.19` PhysicsIQ points and overpowering the other three components (Spatial IoU, Weighted Spatial IoU, and pixel MSE), which all favored sharp step 39 (Section 5.2).
+
+**`PhysicsIQ*` (`IQ*`)** makes one clean change (`Equations 6–7`): frames where neither video moves receive **0 instead of 1**, subtracting the empty-mask fraction `p_00` while keeping `T = 80` in the denominator and recomputing dataset-level normalization against paired real recordings (so `100` still denotes real-to-real agreement). With that single fix, `ST IoU*` flips from favoring the smudge to favoring sharp step 39 by `+1.20` points.
+
+### Fix 2: Screening out frozen and blurred videos (`MTR`)
+
+`WMReward` rewards low `V-JEPA 2` cosine prediction error between predicted and actual future latent representations—a measure of *predictability*, not physical richness. Frozen or blurred videos leave little to predict, so expanding the Best-of-N candidate pool simply gives `WMReward` more lazy candidates to exploit.
+
+Instead of replacing `V-JEPA 2`, **Motion-Texture Reward (`MTR`)** acts as a fast, training-free pre-screen before `WMReward` ranks the survivors (Section 4.2, `Equations 8–11`):
+
+1. **Relative motion screen (`alpha = 0.24`):** Extract binary activity masks against a running background estimate and compute each candidate's motion area divided by the **pool median** motion area (so naturally calm scenes are not penalized). Candidates below `24%` of the pool median fail.
+2. **Patch-level texture retention screen (`beta = 0.58`):** Divide frames into patches and measure mean squared Laplacian edge energy relative to a reference frame (conditioning image for I2V, last conditioning frame for V2V, first generated frame for T2V), **capping each patch at its reference energy** so oversharpening one corner cannot hide blur elsewhere. Candidates retaining under `58%` texture fail.
+3. **Adaptive `K`-relaxation (`K = N / 2`):** If fewer than `K` candidates pass both screens, lower both thresholds simultaneously by the smallest common margin `delta` until at least `K` candidates qualify, then let `WMReward` choose the lowest-error survivor.
+
+Because filtered-out candidates never run through `V-JEPA 2 ViT-giant`, `MTR` is actually **faster** than plain `WMReward`—cutting total PhysicsIQ reward scoring time across the three main pools (`3,168` videos each on two A100 GPUs) from `258.3` minutes down to `211.6` minutes (Appendix A.4, Table 8).
+
+### Empirical results: Scaling, transfer, and blind human evaluation
+
+The authors tune `alpha = 0.24` and `beta = 0.58` on `30` held-out PhysicsIQ inputs and evaluate on the remaining `168` inputs (`N = 16`, `K = 8`) across three main generators—`Wan2.1-14B (I2V)`, `CogVideoX-5B (I2V)`, and `MAGI-1-4.5B (V2V)`—plus an additional `Wan2.2-14B (I2V)` check (Appendix B.3), comparing against uniform sampling, `VideoMAE`, `Qwen3-VL`, `GEOPHYS`, and `WMReward` (Tables 1 and 12):
+
+- **Only method beating random selection across all three main generators under `IQ*`:** Measuring Fraction of Maximum Gain (`IQ*_FMG` relative to uniform sampling and pool maxima), `MTR` recovers **+21.20%** on `Wan2.1` (`27.92%` vs. `WMReward` `26.23%`), **+19.57%** on `CogVideoX` (`25.34%` vs. `WMReward` `21.33%`, which sits at `-4.66%` *worse than uniform* `22.10%`), and **+15.88%** on `MAGI-1` (`34.81%` vs. `WMReward` `26.57%`, `-28.44%` worse than uniform `31.86%`). On `Wan2.2-14B`, `MTR` again leads under `IQ*` (`35.36%` / `+15.80%` FMG vs. `WMReward` `33.47%` / `+3.59%`). Crucially, `MTR` also beats `WMReward` on **Spatial IoU** and **Weighted Spatial IoU**—components untouched by the `PhysicsIQ*` change—and reveals that `GEOPHYS` suffers the same empty-mask inflation as `WMReward` (Table 10).
+- **Reverse scaling cured (Table 3):** As pool size grows from `N = 4` to `N = 16` on PhysicsIQ, `WMReward`'s `IQ*` **declines** on all three generators (`MAGI-1`: `27.65%` → `26.57%`; `Wan2.1`: `26.88%` → `26.23%`; `CogVideoX`: `21.72%` → `21.33%`)—textbook reward over-optimization. With `MTR`, `IQ*` climbs monotonically as `N` grows (`MAGI-1`: `30.92%` → `34.81%`; `Wan2.1`: `27.24%` → `27.92%`; `CogVideoX`: `22.96%` → `25.34%`).
+- **Zero-retune transfer to `VideoPhy` (Table 2):** Transferring `(0.24, 0.58)` unchanged to all `344` text-to-video prompts (`N = 8`, `K = 4`), `MTR` achieves the top Semantic Adherence (`SA`, official `VideoCon-Physics` evaluator) in every interaction type (solid–solid, solid–fluid, fluid–fluid) and overall: **50.61%** on `Wan2.1-14B T2V` (`+4.18 pp` over `WMReward`, `+8.63 pp` over uniform) and **39.89%** on `MAGI-1-4.5B T2V` (`+5.36 pp` over `WMReward`, `+10.70 pp` over uniform).
+- **Blind human validation (Appendix C, Table 11):** Three human annotators judged `594` random pairs per PhysicsIQ generator (`1,782` pairs) and `1,032` pairs per VideoPhy generator (`2,064` pairs) with method names and scores hidden. Independently of selection, `PhysicsIQ*` agrees with human physical-plausibility judgments far more often than original `PhysicsIQ` on every generator (`67.00%` vs. `58.92%` on `Wan2.1`, `61.45%` vs. `54.71%` on `CogVideoX`, `63.97%` vs. `56.06%` on `MAGI-1`). In direct A/B comparisons, human raters prefer `MTR` over `WMReward` in **all five settings**: `57.91%` (`Wan2.1 I2V`), `55.56%` (`CogVideoX I2V`), `54.04%` (`MAGI-1 V2V`), `56.88%` (`Wan2.1 T2V`), and `56.00%` (`MAGI-1 T2V`).
+- **Why adaptive relaxation is essential (Table 4):** Applying the motion threshold strictly without `K`-relaxation actually scores *below* `WMReward` on `Wan2.1` (`23.70%`) and `MAGI-1` (`25.16%`) because harsh filtering drops good clips on low-motion prompts; adding `K = 8` relaxation unlocks both individual screens, and combining motion + texture + relaxation outperforms the better single screen by `+1.37`, `+0.54`, and `+3.38` points.
+
+## Core Concepts
+
+- **Inactivity Shortcut:** Returning to our rotating teapot, an early blurred smear or a frozen clip contains almost no change across frames—so a prediction-error reward sees near-zero surprise, while a benchmark rewarding jointly empty motion masks hands out `1.0` per still frame.
+- **Jointly Empty Mask Credit (`p_00`):** The exact flaw inside `PhysicsIQ`'s `ST IoU` (`Equation 5`): crediting `1.0` whenever neither generated nor real video moves. Removing `p_00` (`ST* = ST - p_00`) stops motionless clips from masquerading as accurate timing.
+- **Pool-Relative Motion & Capped Patch Texture Screening (`MTR`):** Normalizing motion by the *pool median* prevents punishing genuinely calm scenes, while capping each patch's Laplacian energy at the reference frame's energy ensures sharp artifacts in one region cannot mask blur over the moving object.
+- **Adaptive `K`-Relaxation (Design Choice):** Rather than using brittle hard thresholds that can empty the candidate pool or drop valid calm videos, relaxing both screens jointly until at least `K = N / 2` candidates remain keeps enough diversity for `V-JEPA 2` to actually rank physical trajectories.
+
+## The Insight
+
+More test-time compute does not automatically buy better physics; when your reward model and your benchmark share the same blind spot, **scaling `N` amplifies the shortcut while making the leaderboard look better**. Auditing both the proxy reward (`WMReward`) and the evaluation metric (`PhysicsIQ`) together—even with a diagnostic as simple as comparing denoising step `0` against step `39`—immediately exposes degenerate "do nothing" optima, and lightweight admissibility gates (`MTR`) can turn negative Best-of-N scaling back into steady gains without retraining.
+
+## A Critical Reading
+
+The paper's diagnostic probe is remarkably clear and its cross-benchmark plus blind human validation makes a convincing case, while several boundaries deserve attention:
+
+- **Heuristic screens under camera motion or lighting shifts (Limitations):** Because `MTR` relies on running-background subtraction for motion masks and patch-matched Laplacian energy against a single reference frame `x_0`, heavy camera pans, zooms, occlusions, or sudden lighting changes can distort both scores. Note that `PhysicsIQ` scenes are largely tripod-mounted lab setups, which naturally favor background subtraction.
+- **Omitted `VideoPhy` physical-commonsense (`PC`) metric (Section 5.1, Appendix A.3):** On `VideoPhy`, automatic reporting covers only Semantic Adherence (`SA`), omitting video-only `PC` on the grounds that `PC` can itself favor clips showing less of the prompted interaction. While blind human ratings (`56.88%` and `56.00%`) back up `MTR` on physical plausibility, reporting `PC` alongside `SA` in an appendix table would have made the diagnostic picture even more complete.
+- **Modest human win margins & unreported inter-annotator statistics (Appendix C):** Human preference for `MTR` over `WMReward` is consistent across all five settings (`54.04%–57.91%`), yet still leaves `42%–46%` of pairs where raters prefer `WMReward`—underscoring that filtering inactivity fixes a major failure mode without solving physical video plausibility in general. The appendix does not report confidence intervals or inter-annotator agreement (`kappa`) on those `3`-rater votes.
+- **Limits of binary mask evaluation (Limitations):** `PhysicsIQ*` fixes empty-mask inflation, yet still inherits the broader limits of pixel-level motion masks (e.g., penalizing plausible trajectories with slightly shifted timing or camera-angle sensitivity) and depends on dataset-level aggregation rather than per-sample scoring.
+
+## What You Can Use
+
+- **Run a "Step-0 Smudge Probe" before trusting any video reward or benchmark:** Whenever you adopt a learned verifier for Best-of-N search or RL post-training on video models, test whether it ranks blurred early denoising estimates or frozen/slow-motion clips above sharp real or final videos—and check whether scaling `N` from `4` to `16` degrades human-judged quality.
+- **Put cheap admissibility gates in front of expensive world-model verifiers:** If you use prediction-error or reconstruction-error rewards (`V-JEPA 2`, `VideoMAE`, etc.) for inference-time selection, prepend lightweight pool-relative motion and reference-capped texture filters with adaptive `K`-relaxation. You eliminate frozen/blurry degenerate winners *and* reduce GPU scoring time because screened-out candidates skip the world model altogether.
+- **Audit IoU-style benchmarks for degenerate `0/0 = 1` conventions:** Any temporal or sparse segmentation metric that defaults empty-union frames to `1.0` silently subsidizes empty predictions; audit how much of a method's gain comes from `p_00` frames versus genuinely active frames.
+:::
+
+:::zh
+**论文**: [2612.04640](https://arxiv.org/abs/2612.04640) — The Inactivity Shortcut: Improving Physics Rewards and Metrics in Inference-Time Scaling for Video Generation
+**作者**: Hebao Zhu, Xun Lyu, Pu Ren, Dongxia Wu
+**分类**: cs.CV
+**阅读范围**: 完整阅读了未截断的 arXiv 原文 HTML（摘要、第 1–6 节、局限性、致谢、参考文献、表 1–12 及附录 A–D）；图 1、图 2 与图 4 已下载并人工目检，正文嵌入图 1 与图 2；其余矢量图（图 3、图 5）依据图注与正文/表格数据解读。本文为基于原文的读书笔记，不构成独立同行评审或代码复现。
+
+## 问题
+
+看一眼视频扩散模型（`Wan2.1-14B`）生成「转盘上旋转的蓝花茶壶」时的去噪过程（图 1a、第 5.2 节）。
+在**第 0 步去噪**，模型给出的干净视频估计只是一团几乎静止、边缘发虚的糊影——那是无数种可能未来的后验平均；到了**第 39 步**，画面才收敛成一把纹理锐利、平稳旋转的清晰茶壶。
+
+现在拿视频物理测试时缩放（Best-of-N，冻结生成器多采 `N` 条候选、让奖励模型挑最符合物理的一条）里最常用的两把尺子给这两段视频打分：
+
+- 基于 `V-JEPA 2` 未来帧预测误差的奖励模型 **WMReward** 给第 0 步糊影打出 **0.5940**，高过第 39 步清晰茶壶的 **0.5697**；在 PhysicsIQ 全部 `198` 个测试输入上，WMReward 在 `{0, 13, 26, 39}` 四个阶段里把第 0 步糊影排第一的比例高达 **71.2%（141/198）**。
+- 拿生成结果跟真实物理实验录像比对的基准 **PhysicsIQ** 更夸张，给糊影打出 **57.12 分**，把清晰茶壶（**40.78 分**）远远甩在身后。
+
+![静止捷径图 1：第 0 步模糊茶壶与第 39 步清晰茶壶打分对比，以及三款生成器上的 PhysicsIQ* 成绩](/arxiv-visuals/arxiv-inactivity-shortcut-video-physics-rewards/figure1_new.png)
+*图 1（引自原论文）：(a) WMReward 与原始 PhysicsIQ 双双偏爱第 0 步模糊静止的早期估计，而非第 39 步清晰旋转的最终茶壶。(b) 修正后的 PhysicsIQ* 指标下（N = 16），MTR 是唯一在三款生成器上均超越随机均匀采样的筛选方法。*
+
+这正是作者揭示的**「静止捷径（inactivity shortcut）」**：画面动得越少、纹理越糊，世界模型越容易猜中下一帧，同时评测基准又恰好把「双方都没动」算成满分。
+更糟的是两处漏洞会互相放大：在每题 4 条完整生成视频里，WMReward 挑出的视频让检测运动面积骤降 **51.6%**（从 `3.76%` 掉到 `1.82%`，`93%` 的输入都变静止了），可原始 PhysicsIQ 的时空交并比（ST IoU）居然从 `0.08886` 涨到 `0.13934`——拆开一看，**98.5%** 的所谓提升全来自「两边都没动」的空帧，真正重叠的有效运动几乎原地踏步（`0.02041` 到 `0.02118`；第 5.2 节）。
+
+## 翻译
+
+作者查清了两处漏洞各自的机制——一处在评测公式，一处在预测误差奖励——并分别给出无需重新训练模型的直接修补方案（第 4 节、图 2）。
+
+![静止捷径图 2：运动—纹理筛选 MTR 流程与 PhysicsIQ* 指标修正示意](/arxiv-visuals/arxiv-inactivity-shortcut-video-physics-rewards/main_method.png)
+*图 2（引自原论文）：(a) MTR 先按相对运动量与分块纹理保留率筛掉静止、发糊候选（若通过数少于 K 则同步放宽双阈值），再用 V-JEPA 2 WMReward 排序。(b) PhysicsIQ* 从 ST IoU 中去掉「双方均无运动」时的满分奖励并重算归一化基准。*
+
+### 修补一：取消「双双不动给满分」（`PhysicsIQ*`）
+
+原始 `PhysicsIQ` 通过**时空交并比（ST IoU）**衡量生成视频与真实录像在 `T = 80` 帧上的运动位置与时机吻合度。
+按原公式（式 2、式 5），只要某一帧里真实录像和生成视频**都没检测到运动**（并集为空），这一帧直接给满分 **1.0**。
+在第 0 步茶壶探针里，这类双空帧比例（`p_00`）吃掉了 ST IoU 的 **94.24%**，硬生生给第 0 步多加了 `10.19` 分，压过了其余三项原本都支持第 39 步清晰视频的分项（空间 IoU、加权空间 IoU 与像素 MSE；第 5.2 节）。
+
+**`PhysicsIQ*`（记作 `IQ*`）**只动了一刀（式 6–7）：把双空帧得分从 `1` 改为 **`0`**（等价于从 ST IoU 中直接减去 `p_00`），分母仍保留全部 `T = 80` 帧，再按真实双录像重新做数据集级归一化（100 分依然代表两组真实实验录像之间的一致度）。
+这一改动立刻把茶壶探针的时空分项从偏向第 0 步翻转为支持第 39 步 `+1.20` 分。
+
+### 修补二：先筛运动和纹理，再让世界模型排物理（`MTR`）
+
+`WMReward` 本质上测的是「下一帧有多好预测」，而不是「物理演化有多可信」——画面不动或糊成一片最容易预测，候选池越大，这类偷懒样本越多，奖励模型就越爱挑它们。
+作者没有推倒重练世界模型，而是在 `WMReward` 前加了一道廉价、免训练的**运动—纹理筛选门（Motion-Texture Reward, MTR）**（第 4.2 节、式 8–11）：
+
+1. **池内相对运动筛选（`alpha = 0.24`）**：用滑动背景估计提取每条候选的运动面积，再除以**同一候选池的中位运动面积**（避免误伤本身动作就轻的场景）。
+   运动量不到池中位数 `24%` 的候选直接出局。
+2. **分块纹理保留筛选（`beta = 0.58`）**：把画面切块，计算每块拉普拉斯边缘能量并与参考帧对比（图生视频用输入图，视频续写用条件片段末帧，文生视频用生成首帧），且**每块能量以参考帧为上限封顶**，防止某块过锐掩盖主体发糊。
+   纹理保留率低于 `58%` 的候选出局。
+3. **自适应 `K` 放宽（`K = N / 2`）**：如果同时过两关的候选不到 `K` 条，就把两个阈值同步降低最小公共幅值 `delta`，直到至少留下 `K` 条候选，再交由 `WMReward` 选出预测误差最低的一条。
+
+由于被筛掉的候选根本不需要过 `V-JEPA 2 ViT-giant`，`MTR` 反而比原版 `WMReward` **算得更快**：在双卡 A100 上跑完三套 PhysicsIQ 候选池（各 `3,168` 条视频），总打分耗时从 `258.3` 分钟降到 `211.6` 分钟（附录 A.4、表 8）。
+
+### 实测结果：缩放曲线反转、免调参跨库迁移与人工盲评
+
+作者先在 `30` 个留出 PhysicsIQ 输入上网格搜出阈值 `(0.24, 0.58)`，再在其余 `168` 个输入（`N = 16`、`K = 8`）上评测三款主生成器——`Wan2.1-14B (I2V)`、`CogVideoX-5B (I2V)` 与 `MAGI-1-4.5B (V2V)`——并在附录 B.3 补测了 `Wan2.2-14B (I2V)`，同场对比随机采样、`VideoMAE`、`Qwen3-VL`、`GEOPHYS` 与 `WMReward`（表 1、表 12）：
+
+- **`IQ*` 下唯一在三款主生成器全线胜过随机采样的选择法**：按相对池内上限的最大增益占比（`IQ*_FMG`）算，`MTR` 在 `Wan2.1` 上拿到 **+21.20%**（`27.92%` 对比 `WMReward` `26.23%`），在 `CogVideoX` 上拿到 **+19.57%**（`25.34%` 对比 `WMReward` `21.33%`，后者为 `-4.66%` 反而**不如随机抽** `22.10%`），在 `MAGI-1` 上拿到 **+15.88%**（`34.81%` 对比 `WMReward` `26.57%`，后者跌到 `-28.44%` 远低于随机 `31.86%`）。
+  在加测的 `Wan2.2-14B` 上，`MTR` 的 `IQ*` 依然领先（`35.36%` / `+15.80%` FMG 对比 `WMReward` `33.47%` / `+3.59%`）。
+  更重要的是，`MTR` 在**未作任何修改的空间 IoU 与加权空间 IoU** 上同样全面胜过 `WMReward`，说明优势并非来自指标偏心；同时表 10 也揭出 `GEOPHYS` 同样吃进了大量空掩码红利。
+- **治好了「越采越差」的奖励过优化（表 3）**：把候选池从 `N = 4` 扩大到 `N = 16`，`WMReward` 在三款生成器上的 `IQ*` **全部倒退**（`MAGI-1` 从 `27.65%` 跌到 `26.57%`，`Wan2.1` 从 `26.88%` 跌到 `26.23%`，`CogVideoX` 从 `21.72%` 跌到 `21.33%`）；换成 `MTR` 后，三款生成器全部随 `N` 增大稳步攀升（`MAGI-1` `30.92%` → `34.81%`，`Wan2.1` `27.24%` → `27.92%`，`CogVideoX` `22.96%` → `25.34%`）。
+- **零调参迁移至 `VideoPhy` 文生视频（表 2）**：原封不动把 `(0.24, 0.58)` 搬到 `344` 条文生视频提示（`N = 8`、`K = 4`），`MTR` 在固体—固体、固体—流体、流体—流体全部子类及总体语义忠实度（`SA`，官方 `VideoCon-Physics` 评测器）均居第一：`Wan2.1-14B T2V` 达 **50.61%**（高出 `WMReward` `4.18` 点、高出随机 `8.63` 点），`MAGI-1-4.5B T2V` 达 **39.89%**（高出 `WMReward` `5.36` 点、高出随机 `10.70` 点）。
+- **盲评人工检验（附录 C、表 11）**：每对视频由 `3` 位标注者多数表决，隐藏方法名与自动分，覆盖 PhysicsIQ 每模型 `594` 对（共 `1,782` 对）及 VideoPhy 每模型 `1,032` 对（共 `2,064` 对）。
+  独立于任何筛选方法，`PhysicsIQ*` 与人工物理合理性判断的一致率在三款生成器上全面高出原版 `PhysicsIQ`（`Wan2.1` `67.00%` vs. `58.92%`，`CogVideoX` `61.45%` vs. `54.71%`，`MAGI-1` `63.97%` vs. `56.06%`）。
+  在 `MTR` 与 `WMReward` 正面 A/B 盲评里，人工在**全部五组设定中一致更偏爱 `MTR`**：胜率分别为 `57.91%`（`Wan2.1 I2V`）、`55.56%`（`CogVideoX I2V`）、`54.04%`（`MAGI-1 V2V`）、`56.88%`（`Wan2.1 T2V`）和 `56.00%`（`MAGI-1 T2V`）。
+- **消融验证自适应放宽不可或缺（表 4）**：如果硬卡运动阈值不加 `K` 放宽，`MTR` 在 `Wan2.1`（`23.70%`）和 `MAGI-1`（`25.16%`）上甚至低于 `WMReward`；加上 `K = 8` 放宽后，单用运动或单用纹理都能赢过 `WMReward`，二者合用更比各自最佳单项再高 `1.37`、`0.54` 和 `3.38` 分。
+
+## 核心概念
+
+- **静止捷径（Inactivity Shortcut）**：回到那把旋转茶壶，糊影或静止画面几乎没有帧间变化，于是预测误差奖励给出高分，而给空运动帧打满分的评测基准又顺水推舟，让「什么都没发生」显得像「物理很合理」。
+- **双空运动掩码加分（`p_00`）**：`PhysicsIQ` 原版 `ST IoU` 公式里「双方皆静止则得 `1.0`」的约定（式 5）。
+  去掉 `p_00` 变成 `ST* = ST - p_00`，静止片就再也混不到时间对齐分。
+- **池内相对运动 + 封顶分块纹理筛选（`MTR`）**：拿候选池中位数做归一化，避免误伤本来动作幅度小的场景；分块计算拉普拉斯能量并对每块以参考帧封顶，防止局部过锐掩盖主体发糊。
+- **自适应 `K` 放宽（关键设计选择）**：硬阈值容易在低运动场景里把好候选错杀干净，同步微调双阈值确保至少留下 `K = N / 2` 条候选，才能让 `V-JEPA 2` 真正发挥对物理轨迹的排序作用。
+
+## 洞见
+
+往视频生成里砸更多测试时算力，未必换来更靠谱的物理规律——只要奖励模型和评测指标共享同一个盲区，**扩大候选池只会把捷径越放越大，同时把榜单分数刷得更好看**。
+拿「第 0 步糊影 vs. 第 39 步成片」这样一眼见底的探针联合审计奖励与指标，就能迅速揪出「不动即满分」的退化最优解；而在世界模型前加一道轻量的运动—纹理准入门槛，就能在零重训、甚至更省算力的前提下，把负向缩放扳回正向收益。
+
+## 博导审稿
+
+这篇论文的探针设计非常锋利，且用跨基准迁移与盲评人工实验把论据补得很扎实，同时也有几处边界值得留意：
+
+- **剧烈镜头运动与光照突变下的启发式局限（局限性节）**：`MTR` 依赖背景减除算运动面积、依赖逐块拉普拉斯能量对比单张参考帧 `x_0`，一旦遇上大幅推拉摇移镜头、遮挡或光照剧变，这两项统计量可能失真；`PhysicsIQ` 以固定机位实验室场景为主，天然对背景减除更友好。
+- **`VideoPhy` 自动表未一并呈现 `PC` 分（第 5.1 节、附录 A.3）**：作者指出 `VideoPhy` 的纯视频物理常识分（`PC`）本身也会偏爱互动更少的视频，因而正文只报语义忠实度（`SA`），改由盲评人工验证物理合理性。
+  若能在附录补出 `PC` 的对照诊断数据，说服力会更完整。
+- **人工胜率幅度温和且未报标注一致性（附录 C）**：五组盲评胜率稳定在 `54.04%–57.91%`，说明 `MTR` 确实修掉了明显退化，但仍有 `42%–46%` 的样本人类偏好原版 `WMReward`——去静止只是补底线，离真正解决视频物理真实感还有距离；此外附录未报告置信区间或三人标注一致性（如 `kappa`）。
+- **二值掩码评测的固有边界（局限性节）**：`PhysicsIQ*` 清掉了空掩码注水，但像素级运动掩码仍难以宽容「物理合理但时机略偏」的轨迹，也仍依赖数据集级汇总归一化。
+
+## 启发
+
+- **上线任何视频奖励模型或物理基准前，先跑一次「第 0 步糊影探针」**：把早期模糊去噪估计、冻结帧或极慢速退化视频喂给打分器，确认它绝不会排在清晰成片前面，并检查扩大 `N`（如 `4 → 16`）时真实观感是否同步变好而非退化。
+- **在昂贵的世界模型打分器前面加廉价准入闸门**：只要你用预测误差或重建误差类奖励（如 `V-JEPA 2`、`VideoMAE`）做 Best-of-N 筛选，就可以前置池内相对运动与参考封顶纹理筛选（配自适应 `K` 放宽）——既拦住静止糊片，又因跳过淘汰候选而直接省下 GPU 推理时间。
+- **排查所有稀疏交并比（IoU）评测里的「0/0 = 1」约定**：凡是在时空掩码、事件检测或稀疏分割指标里给「双空帧」默认赋 `1.0` 的基准，都值得立刻拆算 `p_00` 占比，防止空预测暗中刷榜。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.04640; sha256: f9157fb249eeb4cd41aef218b3b0c02016a6c9d5a96673315fda9c9bcb88b4f8; complete untruncated HTML (Abstract, Sections 1-6, Limitations, Acknowledgements, References, Tables 1-12, Appendices A-D); Figures 1, 2, and 4 downloaded and visually inspected. */}
