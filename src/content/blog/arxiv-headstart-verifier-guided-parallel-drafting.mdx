@@ -1,0 +1,220 @@
+---
+title:
+  en: "HeadStart: Peeking Inside the Verifier to Draft the Next Speculative Block Early"
+  zh: "借校验中间层，抢跑下轮草稿"
+description:
+  en: "Parallel block drafters like DFlash and DSpark still sit idle while the target LLM verifies each block. HeadStart taps an intermediate verifier layer (~80% depth) with 4.7M learned parameters to jointly predict likely rejection boundaries and correction tokens, drafting candidate next blocks in one packed CUDA-stream pass while verification finishes—yielding 1.03–1.11× single-H200 speedup (+12 to +54 pp AR-normalized) with exact greedy-decoding equivalence, and 1.43–1.51× over single-H100 JetSpec++, though gains shrink out of domain and remain bounded by same-GPU contention."
+  zh: "哪怕换用 DFlash、DSpark 这类一次生成一整块的并行草稿器，投机解码仍逃不开“校验完才能写下一轮草稿”的串行卡顿。HeadStart 在目标校验模型约五分之四深度处引出中间隐状态，仅靠 470 万参数轻量探针联合预测首个拒绝位置与修正词，在第二条 CUDA 流上把多条候选下轮草稿与校验尾段并行重叠，在单张 H200 上比串行草稿提速 1.03–1.11 倍（相对自回归基准多赚 12–54 个百分点）且贪心输出逐词一致，在单张 H100 上达到 JetSpec++ 的 1.43–1.51 倍，但受限于单卡资源争用与跨领域覆盖下降。"
+date: 2026-12-07T08:15:10+08:00
+paperDate: 2026-12-03
+tags: ["arxiv", "ai", "cs.LG", "speculative-decoding", "llm-inference"]
+image: "/arxiv-visuals/arxiv-headstart-verifier-guided-parallel-drafting.png"
+---
+
+:::en
+**Paper**: [2612.06227](https://arxiv.org/abs/2612.06227) — *HeadStart: Verifier-Guided Parallel Drafting for Speculative Decoding*
+**Authors**: Disha Maheshwari, Yong Liu, Yingyan (Celine) Lin
+**Categories**: cs.LG
+**Reading scope**: Original arXiv HTML (`https://arxiv.org/html/2612.06227`, 523,213 bytes; Sections 1–5 and Appendices A–G read in full without excerpting). Figures 1 (`timeline.svg`) and 3 (`architecture.svg`) were visually inspected and reproduced below; Figure 5 (`layer_sweep.svg`) was also visually inspected, and all quantitative tables were read directly from the source HTML.
+
+## The Problem
+
+Watch a single cycle of modern parallel speculative decoding at block size 8—say, a 36-layer **Qwen3-8B** target model verifying a fast 5-layer **DFlash** drafter on a GSM8K math problem (Figure 2, Appendix F Table 10). The drafter fills seven mask slots after the verified anchor token in one quick pass (~2.8 ms). Then the heavy verifier spends ~15.8 ms walking through all 36 layers to judge those eight positions and return a two-part verdict: **how many draft tokens were accepted** (say, the first three) and **which correction token replaces the first rejected slot** (position 4). Only after layer 36 finishes can the drafter wake up and spend another 2.8 ms writing the next block—because it needs both that correction token and the target model's hidden features for the newly accepted prefix.
+
+Across every round, the two models take turns in strict lockstep: verify, wait, draft, verify, wait, draft (Figure 1, top). In the authors' GPU cycle measurements on one H200 (Section 1, Table 10), verification accounts for **84–87%** of each cycle and sequential drafting accounts for **12–15%**—putting an ideal, zero-overhead ceiling of **14–17%** on how much throughput you could recover by hiding the draft completely.
+
+![Figure 1 from arXiv 2612.06227 comparing sequential speculative decoding against HeadStart overlapped drafting on a second CUDA stream](/arxiv-visuals/arxiv-headstart-verifier-guided-parallel-drafting/fig1-timeline.png)
+
+*Figure 1 (reproduced from [Maheshwari et al., 2026](https://arxiv.org/abs/2612.06227)): Sequential parallel drafting must wait for each verification pass to finish. HeadStart taps an intermediate verifier layer and launches a packed multi-branch draft on a second CUDA stream while the verifier completes its final layers.*
+
+Recent systems tried to break this lockstep, yet ran into steep costs (Section 1, Section 2, Appendix D). **JetSpec++** trains a massive 12-layer foresight adapter (**2.32 billion trainable parameters** on Qwen3-8B) plus a 2-layer decoder to forecast future target hidden states—burning roughly 38 extra layer passes per cycle, nearly a full extra verifier pass, which stalls when forced onto one GPU. **DPara** instead fine-tunes the drafter backbone itself to precompute logits across boundaries, but on Qwen3-8B at block size 8 its average acceptance length drops from **5.36 down to 4.43 tokens (~17%)**. Can a serving stack anticipate the verification verdict early enough to draft in parallel on the **same GPU**, without training a giant state predictor or rewriting the drafter?
+
+## The Explanation
+
+The authors' turning point is disarmingly direct: **you do not need a separate multi-billion-parameter network to forecast the verifier's mind—the unfinished verifier pass is already telling you its answer.** Roughly four-fifths of the way through the target model (layer 28 of 36 on Qwen3-4B, layer 29 of 36 on Qwen3-8B, and layer 33 of 40 on Qwen3-14B), the verifier's intermediate hidden states already reveal most rejection boundaries and replacement tokens before the final layers finish (Section 1 and Section 3).
+
+**HeadStart** turns that signal into a three-stage **Predict → Prepare → Match** loop on a single GPU (Figure 3, Section 3.1):
+
+1. **Predict at the tap layer**: As soon as the verifier finishes intermediate layer `e`, a tiny probe reads those layer-`e` states on a second CUDA stream and picks a fixed budget of candidate outcomes—written `K_c + K_b` (for example, `8 + 4`: eight likely `(rejection position, correction token)` pairs plus four likely "bonus" next tokens in case all draft tokens are accepted).
+2. **Prepare in one packed pass**: While the verifier finishes layers `e+1` through `L`, the **completely frozen** 5-layer drafter prepares the next 8-token block for all `K_c + K_b` candidate outcomes simultaneously in one packed pass, using a tiny early-context adapter to stand in for the late verifier layer (`H34` or `H38`) that has not finished yet.
+3. **Match on the real verdict**: The verifier always runs to completion and alone commits tokens. When its real verdict arrives, if the exact boundary and next anchor token match one of the prepared branches (**hit**), HeadStart immediately reuses that ready-made block for the next verification round; otherwise (**miss**), it falls back to a normal fresh draft. Because every reused block still undergoes full target verification in the next cycle, **greedy decoding outputs stay token-for-token identical** to sequential decoding (Section 3.1, Appendix E).
+
+![Figure 3 from arXiv 2612.06227 showing the HeadStart architecture with outcome probe, bonus selector, early-context adapter, and tap layer e](/arxiv-visuals/arxiv-headstart-verifier-guided-parallel-drafting/fig3-architecture.png)
+
+*Figure 3 (reproduced from [Maheshwari et al., 2026](https://arxiv.org/abs/2612.06227)): Four lightweight additions—outcome probe (1), bonus selector (2), early-context adapter (3), and tap layer selection (4)—let a frozen DFlash or DSpark drafter execute concurrently on a second stream without altering target verification.*
+
+### How 4.7M Parameters Pull Off 80%+ Hit Rates
+
+Think of HeadStart like an airport ground crew watching an inbound flight's radar descent 15 minutes before touchdown: instead of building a simulator to guess which gate the plane might prefer, they read the live approach track and pre-position crews at the handful of most likely gates. Every component is kept deliberately featherweight—on Qwen3-8B at block size 8, HeadStart adds only **4,722,702 learned parameters total**, just **0.20%–0.21%** of the released DSpark/DFlash drafter checkpoint (Table 1) and about **0.2%** the size of JetSpec++'s 2.32B-parameter adapter (Appendix D):
+
+- **Probability-aware outcome probe (2.10M params, Section 3.2)**: For each draft slot, a rank-256 bilinear scorer scores the proposed token and the drafter's top eight alternatives against the frozen vocabulary embeddings using the preceding row's layer-`e` state (preserving causality with zero extra transformer layers). It combines that intermediate verifier margin with the drafter's own confidence to estimate both the probability that slot `i` is the *first* rejection (earlier slots accepted, slot `i` rejected) and which of the eight candidates would replace it, then globally picks the top `K_c` `(position, token)` cells across the whole block—so an uncertain slot can claim multiple branches while a near-certain slot claims zero (Figure 4).
+- **Bonus selector (0.52M params, Section 3.3)**: When every draft token is accepted, there is no rejection to route. A tiny rank-64 residual adapter maps the last block position's layer-`e` state through the verifier's frozen final RMSNorm and vocabulary head to pick the top `K_b` bonus anchors.
+- **Early-context adapter (2.10M params, Section 3.4)**: Parallel drafters like DFlash and DSpark condition on hidden states tapped from multiple verifier layers, including one late layer (`H34` on 4B/8B, `H38` on 14B) that has not run yet at tap `e`. Rather than trying to hallucinate every hidden layer, the adapter keeps all already-computed early taps intact and trains one low-rank residual to approximate only the missing late-layer projection from `h^(e)`. Once the real verdict lands, committed history is immediately refreshed with the true late-layer states.
+- **Resource-aware tap & CUDA-stream scheduling (Section 3.5, Appendix C)**: Launching earlier hides 100% of draft time (Figure 5) but gives weaker probe accuracy; launching too late spills draft work past the verifier's finish line. Tapping at `H28` (4B), `H29` (8B), or `H33` (14B) lands right on the knee where a packed draft finishes before the verifier while preserving high probe coverage. To limit same-GPU interference, a **CUDA green context** caps the draft stream to 64 SMs while the verifier keeps access to the full GPU, and the entire cycle—verifier tail, side-stream draft, on-device match, and conditional fallback—is captured inside one CUDA graph.
+
+### Representative Results Across Seven Benchmarks and Two Engines
+
+The authors evaluated **seven target–drafter pairs** (Qwen3-4B, 8B, and 14B × DFlash and DSpark at block size 8, plus Qwen3-4B DFlash at block size 16) across **seven suites**: GSM8K, HumanEval, MATH-500, AIME25, MBPP, LiveCodeBench, and MT-Bench, using BF16 greedy decoding at batch size 1 on one H200 (Section 4.1). Probes were trained **only on math and code prompts** (Nemotron Math and CodeAlpaca), making MT-Bench a true out-of-domain dialogue test.
+
+- **Probe & bonus accuracy (Sections 4.2–4.3, Tables 2–3, 7–8)**: Across all 49 model–suite cells at the tap layer, the drafter's eight-token candidate pool contains the true correction **90.7%** of the time on average, and the probe's top `K_c = 8` branches jointly nail *both* the exact first-rejection position and exact replacement token on **79.9%** of rejections (rising to **84.8%** at `K_c = 12`). On full-block accepts, `K_b = 4` bonus branches cover **85.1%** of next tokens (and **89.8%** at `K_b = 8`). On out-of-domain MT-Bench, however, pool recall dips to 75.4%–80.7% and joint `K_c = 8` coverage falls to **59.8%–64.7%**.
+- **Single-H200 end-to-end speedup (Section 4.4, Table 4)**: Across all 49 cells—with identical greedy outputs on every validated repeat—HeadStart runs **1.03–1.11× faster than the paired sequential drafter**, adding **+12 to +54 percentage points** of AR-normalized speedup. For instance, on MATH-500, Qwen3-4B DFlash (block size 16) jumps from **6.080× AR** to **6.615× AR (+54 pp)**, and Qwen3-8B DSpark (block size 8) jumps from **4.985× AR** to **5.390× AR (+41 pp)** (and on GSM8K from **4.874×** to **5.310×, +44 pp**). Out-of-domain MT-Bench gains are smaller (**+12 to +23 pp**) yet still consistently positive.
+- **Minimal acceptance-length loss (Appendix G, Table 11)**: Holding the budget fixed at `8 + 4`, using approximate early context shaves only **1.69%** off average tokens accepted per cycle (`tau`) across all 49 cells (worst case **-3.69%** on Qwen3-4B DSpark MATH-500)—an order of magnitude milder than DPara's ~17% drop on Qwen3-8B.
+- **The same-GPU contention reality check (Appendix F, Table 10)**: Instrumented GSM8K cycle profiles explain why hiding a 12–15% draft does not yield a full 14–17% speedup. Sharing one H200 slows the verifier pass by **+0.38 to +1.20 ms (+2.7% to +5.7%, ~4.6% average)** due to GPU contention; yet slashing critical-path drafting from **2.40–3.42 ms** down to **0.25–0.53 ms** (spill + average miss fallback, with **82.1%–84.9%** branch reuse) still trims total GPU cycle time by **7.2%–10.7%**.
+- **Head-to-head against JetSpec++ on H100 (Section 4.5, Table 5)**: Inside JetSpec++'s own serving engine on **one H100 (80 GB)** with Qwen3-8B, JetSpec++ (block size 16) reaches **2.86× AR** on GSM8K and **2.50× AR** on HumanEval because its heavy foresight adapter contends with verification. HeadStart reaches **4.08× / 3.61× AR** with DFlash and **4.19× / 3.78× AR** with DSpark—**1.43–1.51× faster than single-GPU JetSpec++**! Crucially, the authors also show the honest boundary: when JetSpec++ is given a **second dedicated H100** just for drafting (Table 5, bottom row), 2-GPU JetSpec++ climbs to **5.30× AR** (GSM8K) and **4.65× AR** (HumanEval), beating 1-GPU HeadStart because it no longer pays same-GPU contention or block-8 acceptance limits.
+
+## Core Concepts
+
+### 1. Joint Boundary–Token Allocation Over Fixed Per-Position Fan-Out
+
+On our block-size-8 GSM8K cycle, a naive speculator might spend one branch at every slot, wasting compute on slots that are 99% likely to be accepted. HeadStart instead multiplies each slot's *first-rejection probability* (everything before it accepted, this slot rejected) by each candidate replacement token's conditional score (Eq. 5, Figure 4) and allocates its fixed `K_c` budget globally across the entire `position × candidate` grid—concentrating branches on the exact two or three shaky positions where the verifier is most likely to diverge.
+
+### 2. Approximating Only the Missing Late-Layer Projection
+
+When drafting starts at layer `e = 29` on Qwen3-8B, the drafter already has real verifier features from every earlier tap layer—it is missing only the single late tap `H34`. Instead of training a multi-billion-parameter transformer to predict all verifier states (like JetSpec++), HeadStart freezes the native projections and trains a 2.1M-parameter low-rank residual solely for the difference between `H34` and `H29` (Eq. 7). That surgical substitution keeps the drafter frozen and limits acceptance-length loss to just 1.69% on average.
+
+### 3. Single-GPU Stream Contention and the Tap-Depth Trade-Off
+
+On one GPU, parallel streams are not free: running the packed draft while the verifier executes layers `e+1..L` slows the verifier pass by ~4.6% on GSM8K (Table 10). Tapping too early wastes probe accuracy; tapping too late leaves exposed draft spill after the verifier finishes (Figure 5). Restricting the draft stream to 64 SMs via a CUDA green context and picking the tap layer right on the overlap knee turns that contention trade-off into a net 7.2%–10.7% shorter cycle.
+
+## The Insight
+
+**You do not need a heavy forecasting model to overlap speculative drafting with verification—because the target verifier itself already reveals ~80% of its first-rejection outcomes at ~80% depth.** On a single GPU, reading those live intermediate states with a 4.7M-parameter probe beats billion-parameter foresight adapters cleanly by avoiding heavy extra passes, though its absolute ceiling remains governed by sequential drafting's share of the cycle (12–15%) and single-GPU stream contention.
+
+## A Critical Reading
+
+This is a crisp, disciplined systems paper with strong engineering honesty: it states the 14–17% theoretical ceiling up front in Section 1, decomposes same-GPU contention in Table 10, reports the slight acceptance-length dip in Table 11, and includes the 2-GPU JetSpec++ row in Table 5 rather than hiding it. Several scope limits stand out from the supplied text:
+
+- **Greedy decoding at batch size 1 only**: Every evaluation uses **temperature 0 (BF16 greedy decoding)** at **batch size 1** (Section 4.1, Appendix E). Under stochastic sampling (where rejection and replacement distributions are broader) or high-concurrency serving batches (where GPU compute is already saturated, increasing stream contention), both probe hit rates and single-GPU overlap margins remain untested.
+- **Modest relative gain over an already-fast sequential drafter**: Because parallel block drafters already cut drafting to 12–15% of each cycle, hiding it yields **1.03–1.11×** over sequential DFlash/DSpark (while looking larger as +12 to +54 pp when normalized to autoregressive baseline). That is a genuine win for latency-sensitive single-GPU serving, but far smaller than dedicating a second GPU to a larger-block speculator when extra hardware is available (Table 5).
+- **Out-of-domain drop & per-pair fitting**: Because probes were trained on math and code prompts, MT-Bench joint coverage fell ~15–20 points to **60–65%**, and each `(target, drafter, block size, tap)` combination requires its own fitted probe, bonus selector, and early-context adapter (Appendix A).
+- **Kernel & AR-reference caveats**: Appendix C notes that HeadStart's parallel drafting path uses optimized fused draft-layer kernels to mitigate contention while the sequential baseline retains unmodified drafter kernels—a minor implementation asymmetry whose standalone contribution is not separately ablated in the paper. Appendix E also notes that token-level exactness was verified against Sequential (not against eager AR), and on the JetSpec++ engine speculative and AR outputs can differ.
+
+## What You Can Use
+
+Returning to our single-GPU serving team running Qwen3 with a parallel block drafter like DFlash or DSpark:
+
+- **First profile your verifier-to-draft cycle ratio**: Measure what fraction of each decode round sits in the sequential drafter (12–15% in this paper's H200 setup). If drafting is a meaningful latency slice on a single-GPU batch-1 deployment—and you cannot spare a second GPU—**HeadStart-style intermediate-layer tapping** is a drop-in, drafter-frozen way to claw back ~7–11% cycle latency without sacrificing greedy exactness.
+- **Fit the probe on your actual traffic domain**: Do not train only on math/code if you serve open-ended dialogue; MT-Bench showed a ~15–20-point drop in joint outcome coverage when the probe ran out of domain.
+- **Pin GPU stream quotas when overlapping on one device**: Copy HeadStart's **CUDA green context** pattern (capping the side-stream drafter's SM budget so the verifier keeps priority) and sweep the tap layer empirically on your exact GPU and context length before locking in `e`—because verifier contention can easily eat your overlap gains if the side stream runs unconstrained.
+:::
+
+:::zh
+**论文**: [2612.06227](https://arxiv.org/abs/2612.06227) — *HeadStart: Verifier-Guided Parallel Drafting for Speculative Decoding*
+**作者**: Disha Maheshwari, Yong Liu, Yingyan (Celine) Lin
+**分类**: cs.LG
+**阅读范围**: arXiv 原文 HTML（`https://arxiv.org/html/2612.06227`，523,213 字节；完整通读正文第 1–5 节及附录 A–G，无删节）。图 1（`timeline.svg`）、图 3（`architecture.svg`）与图 5（`layer_sweep.svg`）均已人工目视核验，其中图 1 与图 3 裁剪转图附于文中；所有定量数据均直接核自原文表格。
+
+## 问题
+
+把镜头拉近到一轮块大小为 8 的现代并行投机解码——比如在 GSM8K 数学题上，让 36 层的 **Qwen3-8B** 目标模型去校验一个 5 层的 **DFlash** 并行草稿器（图 2、附录 F 表 10）。
+草稿器一口气填完锚点后面的 7 个掩码词，只花了约 2.8 毫秒。
+接着沉重的校验模型花约 15.8 毫秒走完 36 层，给出两半裁决：**前几个草稿词过关了**（比如前 3 个），以及**第一个被打回的位置该换成哪个修正词**（第 4 位）。
+偏偏要等第 36 层全部算完，草稿器才能重新开工再花 2.8 毫秒写下一轮草稿——因为它既需要那个修正词当新锚点，也需要目标模型给新确认前缀算出的高层特征。
+
+于是每一轮都卡死在严格交替的节拍里：校验、干等、写草稿、再校验、再干等（图 1 上半）。
+作者在单张 H200 上的周期剖分显示（第 1 节、表 10），校验占每轮时间的 **84%–87%**，串行草稿占 **12%–15%**——哪怕能把草稿时间零成本彻底藏掉，理论吞吐上限也就在 **14%–17%** 之间。
+
+![arXiv 2612.06227 图 1：串行投机解码与 HeadStart 在第二条 CUDA 流上重叠写草稿的时间线对比](/arxiv-visuals/arxiv-headstart-verifier-guided-parallel-drafting/fig1-timeline.png)
+
+*图 1（引自 [Maheshwari et al., 2026](https://arxiv.org/abs/2612.06227)）：串行草稿器必须等每轮校验彻底结束才启动；HeadStart 在校验模型跨过中间层 `e` 后立即在第二条流上启动探针与打包草稿，让匹配分支在裁决落地前就准备就绪。*
+
+此前已有几条路试图打破这堵串行墙，但代价都不轻（第 1、2 节与附录 D）。
+**JetSpec++** 额外挂了一套 12 层前瞻适配器（在 Qwen3-8B 上有 **23.2 亿可训练参数**）加 2 层解码器去硬预测目标模型的未来隐状态，每轮多跑约 38 层前向计算——几乎抵得上再跑一遍校验模型，挤在单卡上立刻堵车。
+**DPara** 则直接微调草稿器主干去为各种接受边界预计算分布，可结果在 Qwen3-8B 块大小 8 上把平均接受长度从 **5.36 词拉跌到 4.43 词（掉了约 17%）**。
+有没有办法**既不训几十亿参数的预测器、也不改动原草稿器**，就在**同一张 GPU** 上提前猜中校验结果、把下一轮草稿和本轮校验重叠起来？
+
+## 翻译
+
+作者的转折点干净利落：**根本没必要另训一个大模型去猜校验器在想什么——正在跑的校验器自己走到五分之四深度时，答案已经写在中间层隐状态里了。**
+在 Qwen3-4B 的第 28 层（共 36 层）、Qwen3-8B 的第 29 层（共 36 层）和 Qwen3-14B 的第 33 层（共 40 层），校验模型的中间隐状态已经足以在不增加任何 Transformer 层的前提下，提前挑出绝大多数首次拒绝位置与修正词（第 1、3 节）。
+
+**HeadStart** 顺着这一观察，在单张 GPU 上搭出了三步走的**预测 → 预备 → 匹配**流水线（图 3、第 3.1 节）：
+
+1. **在引出层做预测（Predict）**：校验模型刚算完中间层 `e`，第二条 CUDA 流上的轻量探针立刻读取这层状态，按固定预算 `K_c + K_b`（例如 `8 + 4`）挑出最可能的候选结局——8 组“首个拒绝位置 + 修正词”分支，加上 4 个面向“整块全通过”情形的额外奖励锚点词。
+2. **一次打包预备多条分支（Prepare）**：趁校验模型继续跑完剩下的 `e+1` 到 `L` 层，**完全冻结**的 5 层原草稿器把全部 `K_c + K_b` 条分支打包成一次批量前向，同时用极轻量的早期上下文适配器补齐还没算到的后层特征（如第 34 或 38 层）。
+3. **等真裁决落地再匹配（Match）**：校验模型照常跑完最后一层并独自掌握提交权。
+裁决一出，只要真实边界和下一锚点正好命中预备好的某条分支（**命中**），立刻无缝复用那块现成草稿送进下一轮校验；没猜中（**未命中**），才退回普通草稿补写一次。
+由于每一块被复用的草稿下一轮照样要过完整校验，**在评测的贪心解码设定下，输出与串行解码逐词完全一致**（第 3.1 节、附录 E）。
+
+![arXiv 2612.06227 图 3：HeadStart 架构总览，展示结局探针、奖励选择器、早期上下文适配器与引出层 e 的配合](/arxiv-visuals/arxiv-headstart-verifier-guided-parallel-drafting/fig3-architecture.png)
+
+*图 3（引自 [Maheshwari et al., 2026](https://arxiv.org/abs/2612.06227)）：结局探针（1）、奖励选择器（2）、早期上下文适配器（3）与引出层选择（4）四个轻量部件，让冻结的 DFlash 或 DSpark 草稿器在校验尾段并行起跑，同时把最终提交权牢牢留在完整校验模型手里。*
+
+### 470 万参数如何换来八成以上的命中率？
+
+可以把 HeadStart 想象成盯着进港航班下降雷达的机坪地勤：与其花大价钱造一套气象仿真器去盲猜飞机停哪，不如直接看降落前 15 分钟的实时航迹，把地勤提前派到最可能的几个登机口。
+整套附加模块极其克制——在 Qwen3-8B 块大小 8 上，HeadStart 新增的可学习参数总共只有 **4,722,702 个**，仅占公开草稿器权重的 **0.20%–0.21%**（表 1），大约只有 JetSpec++ 那套 23.2 亿参数适配器的 **0.2%**（附录 D）：
+
+- **概率感知结局探针（210 万参数，第 3.2 节）**：对每个草稿槽位，一个秩为 256 的双线性打分器读取前一行在 `e` 层的隐状态（保因果、零额外 Transformer 层），给原草稿词和草稿器排名前 8 的备选词打分，再融合草稿器自身置信度，同时估算“前面都过、偏偏这一格首次被打回”的概率和各备选修正词的条件得分。
+  最后它把两者相乘，在整块所有“位置 × 备选词”格子里做**全局排序**，把 `K_c` 条预算动态分给最不稳的槽位——拿不准的位置可以分到好几条分支，稳过的位置一条也不浪费（图 4）。
+- **奖励词选择器（52 万参数，第 3.3 节）**：如果整块 8 个词全通过，就没有拒绝边界可言。
+  一个秩 64 的微型残差模块读取块尾位置的 `e` 层状态，直接过一遍目标模型冻结的最终归一化层和词表头，挑出最可能的 `K_b` 个额外奖励锚点。
+- **早期上下文适配器（210 万参数，第 3.4 节）**：DFlash 和 DSpark 需要拼接目标模型多层特征，其中最晚一层（4B/8B 为 H34，14B 为 H38）在 `e` 层时还没算出来。
+  适配器把已经算好的早层特征原样保留，只用低秩残差从 `h^(e)` 逼近那一份缺失的后层投影；等真实裁决落地，已确认历史立刻换回真正的后层特征。
+- **单卡资源感知的引出层与 CUDA 流调度（第 3.5 节、附录 C）**：引出太早，探针还没看清；引出太晚，打包草稿赶不上校验收尾（图 5）。
+  选在 `H28`（4B）、`H29`（8B）和 `H33`（14B）刚好踩在“草稿 100% 藏进校验尾段”的拐点上。
+  为了防止两条流在单张 GPU 上互抢算力，运行时用 **CUDA green context** 把草稿流限制在 64 个 SM 内，把整卡优先留给校验流，并把校验尾段、侧流草稿、片上匹配与未命中回退整条链路打包进单张 CUDA 图执行。
+
+### 七大基准与两套引擎上的实测账本
+
+作者在单张 H200 上评测了 **7 组目标–草稿组合**（Qwen3-4B/8B/14B 配 DFlash 与 DSpark 块大小 8，外加 Qwen3-4B DFlash 块大小 16）和 **7 套基准**（GSM8K、HumanEval、MATH-500、AIME25、MBPP、LiveCodeBench 与 MT-Bench），统一采用 batch size 1、BF16 贪心解码（第 4.1 节）。
+探针**只在数学与代码数据上拟合**（Nemotron Math 与 CodeAlpaca），因此多轮对话基准 MT-Bench 是货真价实的跨领域大考。
+
+- **探针与奖励覆盖率（第 4.2–4.3 节、表 2–3 与表 7–8）**：在全部 49 组“模型 × 基准”中，草稿器的 8 词备选池平均有 **90.7%** 包含真正的修正词；取 `K_c = 8` 条分支时，探针同时猜中精确拒绝位置与修正词的联合覆盖率达 **79.9%**（`K_c = 12` 时升至 **84.8%**）。
+  整块全通过时，`K_b = 4` 条奖励分支覆盖了 **85.1%** 的下一词（`K_b = 8` 时达 **89.8%**）。
+  不过在跨领域的 MT-Bench 上，备选池召回跌至 75.4%–80.7%，`K_c = 8` 联合覆盖率滑落到 **59.8%–64.7%**。
+- **单张 H200 端到端提速（第 4.4 节、表 4）**：全部 49 组设置均与串行基线逐词一致，HeadStart 相对配套串行草稿提速 **1.03–1.11 倍**，折合相对自回归基线（AR）多赚 **12–54 个百分点**。
+  例如在 MATH-500 上，Qwen3-4B DFlash（块 16）从 **6.080× AR** 涨到 **6.615× AR（+54 pp）**，Qwen3-8B DSpark（块 8）从 **4.985× AR** 涨到 **5.390× AR（+41 pp）**（GSM8K 上则从 **4.874×** 涨到 **5.310×，+44 pp**）。
+  跨领域的 MT-Bench 涨幅收窄到 **+12 至 +23 pp**，但依然全线为正。
+- **极小的接受长度损耗（附录 G、表 11）**：固定在 `8 + 4` 预算下，用早期近似特征代替后层特征仅令平均每轮接受词数 `tau` 下降 **1.69%**（最差仅 **-3.69%**），远轻于 DPara 在 Qwen3-8B 上约 17% 的跌幅。
+- **单卡争用的真实账本（附录 F、表 10）**：GSM8K 的周期剖析解释了为什么藏掉 12–15% 的草稿时间不会换来整整 14–17% 的净提速。
+  单卡并行让校验阶段因资源争用变慢了 **0.38–1.20 毫秒（+2.7% 至 +5.7%，平均约 4.6%）**；但关键路径上的草稿耗时从 **2.40–3.42 毫秒**骤降到 **0.25–0.53 毫秒**（外溢与未命中平均回退，分支复用率达 **82.1%–84.9%**），净周期仍缩短了 **7.2%–10.7%**。
+- **在 H100 上正面对比 JetSpec++（第 4.5 节、表 5）**：把所有方法放进 JetSpec++ 自己的推理引擎，在**单张 H100（80 GB）** 跑 Qwen3-8B：JetSpec++（块 16）因前瞻适配器太重，在 GSM8K / HumanEval 上仅跑出 **2.86× / 2.50× AR**；HeadStart 搭配 DFlash 跑出 **4.08× / 3.61× AR**，搭配 DSpark 跑出 **4.19× / 3.78× AR**，达到单卡 JetSpec++ 的 **1.43–1.51 倍**。
+  作者同时也坦诚列出了双卡对照（表 5 末行）：一旦给 JetSpec++ 配上**第二张专用 H100** 单独跑草稿，双卡 JetSpec++ 冲到了 **5.30× / 4.65× AR**，反超单卡 HeadStart——因为双卡彻底消除了单卡争用并保住了块 16 的长接受窗口。
+
+## 核心概念
+
+### 1. 全局联合预算分配（Joint Boundary–Token Allocation）
+
+回到块大小 8 的 GSM8K 例子，如果死板地给 8 个位置各分 1 条分支，九成稳过的槽位就白白占了名额。
+HeadStart 把每个槽位“首次被打回”的概率和各备选词的条件得分相乘（公式 5、图 4），在整张“位置 × 备选词”网格里统一挑出前 `K_c` 格，把宝贵的分支集中砸在最容易出错的那两三个节点上。
+
+### 2. 只补缺失的那一层后段投影
+
+在 Qwen3-8B 第 29 层提前起跑时，草稿器真正缺的不是整个校验模型的状态，而仅仅是还没算到的最后那一个特征引出层 `H34`。
+HeadStart 保留所有已算好的早层投影，只用 210 万参数的低秩残差去填补 `H34` 与 `H29` 之间的投影差值（公式 7），既免掉了动刀微调草稿器主干的风险，又把平均接受长度损耗压在 1.69%。
+
+### 3. 单卡流争用与引出深度的平衡点
+
+在同一张 GPU 上开双流并行不是免费的午餐：草稿流会拖慢校验尾段约 4.6%（表 10）。
+引出太早探针看不准，引出太晚草稿盖不住（图 5）。
+用 CUDA green context 给草稿流划出 64 个 SM 的算力上限、再把引出层卡在恰好 100% 隐藏草稿的深度拐点，才是单卡净提速 7.2%–10.7% 的关键工程抓手。
+
+## 洞见
+
+**想把投机解码的草稿和校验并行重叠起来，不必另建几十亿参数的预测模型——目标校验器自己在走到八成深度时，就已经把近八成的首次拒绝结局写在了中间隐状态里。**
+在单张 GPU 上，靠 470 万参数轻量探针“就地取材”远比沉重的前瞻适配器划算得多；但它能赚到的净加速，也注定受限于串行草稿原本的占比（12–15%）和单卡资源争用。
+
+## 博导审稿
+
+这是一篇工程诚意很足、定位清醒的系统论文：开篇就坦承隐藏草稿的理论上限只有 14–17%，附录 F 老实拆出了单卡争用拖慢校验 4.6% 的代价，附录 G 交代了 1.69% 的接受长度损耗，表 5 也把双卡 JetSpec++ 的反超结果原样摆了出来。
+按原文给出的材料，几个关键边界依然值得留意：
+
+- **仅验证了 batch size 1 的贪心解码**：全部主实验都是 **温度 0（BF16 贪心）+ 单请求 batch 1**（第 4.1 节、附录 E）。
+  换到带随机采样的温度设定（候选分支更发散）或高并发批量推理（GPU 本身已被打满、双流争用会更剧烈）时，探针命中率与单卡净收益还能剩多少，原文尚未回答。
+- **相对高效串行草稿的绝对增幅不算夸张**：因为 DFlash/DSpark 本身已把草稿压到每轮 12–15%，重叠后相对串行草稿的实际倍率是 **1.03–1.11×**（折算到 AR 基线才显得有 +12 到 +54 个百分点）。
+  对单卡低延迟场景是实打实的低成本加速，但若机房富余第二张卡，双卡专用草稿方案（表 5）的绝对上限依然更高。
+- **跨领域衰减与逐组合拟合成本**：探针只在数学和代码数据上训练，碰到 MT-Bench 对话任务时联合覆盖率立刻跌掉 15–20 个百分点（降至 60–65%）；而且每换一组“目标模型 × 草稿器 × 块大小 × 引出层”，都得重新拟合探针、奖励选择器和早期适配器（附录 A）。
+- **内核优化与 AR 基线的小细节**：附录 C 坦承 HeadStart 并行路径用了融合优化的草稿层内核以减轻争用，而串行基线保留了原版草稿器内核——这部分内核差异单独贡献了多少提速并未独立消融。
+  此外附录 E 注明逐词一致性只对着串行草稿核验过（未对着原生 AR 核验），且在 JetSpec++ 引擎上投机输出与 AR 输出可能存在差异。
+
+## 启发
+
+回到开头那支在单张 GPU 上跑 Qwen3 加并行草稿器的推理团队：
+
+- **先量出自家草稿在单轮周期里占多少时间**：如果串行草稿占比落在本论文类似的 12–15% 区间，而且你受限于单卡单流低延迟场景（拿不出第二张卡跑专用草稿器），引入 HeadStart 式的**中间层探针 + 打包预备**就能在不改草稿器权重、不损贪心一致性的前提下多挤出 7–11% 的周期缩减。
+- **探针一定要用线上真实业务分布来拟合**：别只拿数学和代码数据训完就上对话服务——MT-Bench 已经给出前车之鉴，跨领域会让联合命中率直接掉 15–20 个百分点。
+- **单卡双流重叠务必给草稿流设 SM 上限并实测引出层拐点**：直接复用文中用 **CUDA green context** 限制草稿流 SM 数的做法，并在你的目标 GPU 与典型上下文长度上重扫一遍引出深度；否则放任草稿流与校验流硬抢算力，很容易把重叠省下的毫秒数全赔在校验变慢上。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.06227 (SHA-256: 3c2a71edc06bec431e1f9af124d3095f01b7611c0824a21ee8f969aa722aaf69); Sections 1–5 and Appendices A–G read in full without excerpting; Figures 1 (timeline.svg) and 3 (architecture.svg) visually inspected and reproduced under public/arxiv-visuals/arxiv-headstart-verifier-guided-parallel-drafting/; Figure 5 (layer_sweep.svg) visually inspected; all tables read directly from HTML. */}
