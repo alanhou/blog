@@ -1,0 +1,236 @@
+---
+title:
+  en: "UniFlux: Teaching a Pretrained Image Generator to Write and Reason"
+  zh: "让生图模型开口写长推理"
+description:
+  en: "Pretrained Multimodal Diffusion Transformers like FLUX already feed visual features into their text tokens at every layer—then throw the text stream away at the end. UniFlux attaches a vocabulary head and LoRA adapters to turn that dormant text stream into a block-wise discrete flow-matching reasoner (32-token causal blocks denoised in parallel), then aligns both directions via X-GRPO, a cross-modal RL objective that gives positive credit only when a text response and the images regenerated from it both beat their group baselines—lifting FLUX.2-Klein 9B to 68.82 MMMU, 80.43 MathVista, and 0.91 GenEval, and FLUX.2-dev 32B to 74.05 MMMU and 84.56 MathVista."
+  zh: "像 FLUX 这样的多模态扩散 Transformer（MM-DiT）在每一层都在让图像和文本 token 双向交互，只是最后顺手把文本流丢掉了。UniFlux 给这条沉睡的文本流接上词表头和 LoRA，用“块间因果、块内并行”的离散流匹配（每块 32 个 token）教它开口写长推理，再用跨模态强化学习 X-GRPO 把写与画绑在一起——只有当回答本身以及按回答重画出的图双双高于组内基线时才给正奖励——将 FLUX.2-Klein 9B 推到 MMMU 68.82、MathVista 80.43 与 GenEval 0.91，并将 32B 推到 74.05 与 84.56，同时在隐藏编码器参数量、短文本延迟和裁判依赖上暴露出清晰的边界。"
+date: 2026-12-07T20:08:00+08:00
+paperDate: 2026-12-03
+tags: ["arxiv", "ai", "cs.CV", "multimodal", "diffusion", "flow-matching"]
+image: "/arxiv-visuals/arxiv-uniflux-flux-learns-to-write.png"
+---
+
+:::en
+**Paper**: [2612.06439](https://arxiv.org/abs/2612.06439) — *Flux Learns to Write*
+**Authors**: Onkar Susladkar, Tushar Prakash, Kiet A. Nguyen, Adheesh Sunil Juvekar, Tianjiao Yu, Yifan Shen, Sparsh Mittal, Inderjit S Dhillon, Xiaochen Zhao, Ismini Lourentzou (University of Illinois Urbana-Champaign, Indian Institute of Technology Roorkee, Google, ByteDance Inc.)
+**Categories**: cs.CV
+**Reading scope**: Original arXiv HTML (`https://arxiv.org/html/2612.06439`, 755,374 bytes; Abstract, Sections 1–6, and Appendices A–L read in full without excerpting). Figures 1 and 3 were visually inspected and reproduced below; all other figures were read via their captions and accompanying text, and Tables 1–14 were read directly from the source HTML.
+
+## The Problem
+
+Look inside a modern text-to-image generator like **FLUX** or **Stable Diffusion 3**—architectures known as **Multimodal Diffusion Transformers (MM-DiTs)**—and you notice a curious waste (Section 1 and Section 3.1). Unlike older U-Net or one-way DiT generators where frozen text embeddings simply steer image pixels from the sidelines, an MM-DiT processes image tokens and text tokens inside the same joint attention layers. At every layer, image tokens attend to text tokens *and* text tokens attend back to the evolving image tokens. By the final block, the text stream has quietly absorbed rich, spatially grounded visual semantics—and then the model discards it, attaching an output head only to the image stream.
+
+Meanwhile, researchers trying to build **unified multimodal models** (one backbone that both *understands* images and *generates* them) keep hitting a three-way trade-off (Section 1 and Section 2):
+
+1. **Autoregressive for both modalities** (Chameleon, Emu3, Janus-Pro): clean single objective, but predicting thousands of visual tokens one by one makes high-resolution generation slow.
+2. **Autoregressive text + diffusion/flow images** (Show-o2, Transfusion, BAGEL, MammothModa2): faster image synthesis, but the two modalities optimize completely different training objectives.
+3. **Diffusion or discrete flow for both modalities** (D-DiT, UniDisc, Muddit, MMaDA, FUDOKI): unified generative family, but they denoise the *entire* text response at once. Full-sequence denoising forces fixed-length, non-causal text refinement, making it hard to build a long, step-by-step chain of visual reasoning without losing earlier deductions.
+
+Even worse, gluing understanding and generation into one network does not guarantee they agree (Section 1). Without visual fidelity feeding back into textual reasoning, a unified model can produce fluent, confident answers that hallucinate visual details—or pretty images that quietly drop constraints from the prompt. Can we wake up the dormant text stream already sitting inside FLUX so it can *write* coherent multi-step reasoning, and make its drawing hand audit its writing hand?
+
+## The Explanation
+
+Susladkar et al. propose **UniFlux**, a two-stage recipe that turns a pretrained MM-DiT image generator (**FLUX.2-Klein 9B** or **FLUX.2-dev 32B**) into a unified vision-language reasoner and image generator without bolting on a separate autoregressive LLM decoder (Section 3.2).
+
+Imagine an illustrator who has spent years sketching from verbal briefs while staring at reference canvases, quietly developing a sharp eye for layouts, labels, and object counts—but never learned to speak aloud. UniFlux teaches that illustrator in two stages: first, **giving the visual-text stream a voice that speaks one short paragraph at a time**, and second, **running a Pictionary-style self-check where the illustrator only earns credit if its explanation is both judged right *and* detailed enough to redraw the original picture**.
+
+![Figure 1 from arXiv 2612.06439 showing UniFlux's block-wise discrete flow matching for text reasoning and X-GRPO cross-modal feedback loop](/arxiv-visuals/arxiv-uniflux-flux-learns-to-write/fig1-teaser.png)
+
+*Figure 1 (reproduced from [Susladkar et al., 2026](https://arxiv.org/abs/2612.06439)): Left: UniFlux generates multi-step visual reasoning in sequential 32-token blocks using block-wise discrete flow matching (parallel refinement inside each block, causal context across blocks). Right: During X-GRPO, each candidate response is turned into an image-generation instruction and redrawn through the model's own continuous flow-matching pathway, coupling language and visual rewards.*
+
+### Stage I: Waking Up the Text Stream With Block-Wise Discrete Flow Matching
+
+In a pretrained FLUX MM-DiT, dual-stream blocks process text and image streams jointly before feeding into single-stream blocks that concatenate both streams (Section 3.2, Figure 3). UniFlux extends the text stream all the way to the **final MM-DiT layer**—a choice backed by an ablation in Appendix I.3 showing MMMU accuracy rising from **59.83** at the 6th layer to **63.54** at the 12th layer and **68.82** at the final layer—and attaches a trainable answer-token embedding plus a vocabulary MLP head (`g_T`).
+
+To avoid wrecking FLUX's pretrained visual-generation prior, Stage I freezes the MM-DiT weights and trains **LoRA adapters** (rank `r = 64`, scaling `alpha = 16` across Q, K, V, Out, and In projections) together with the answer-token embedding and vocabulary head for **15,000 optimizer steps** (`2,560` examples per effective global batch; Appendix A, Table 6). Training draws on roughly **85M examples** across three collections—50M generation-understanding alignment pairs (45M text-target, 5M text-to-image), 15M visual instruction tuning examples, and 20M visual reasoning examples including 2.0M filtered GPT-4V synthetic chain-of-thought traces—plus 721K interleaved multi-image examples from Mantis-Instruct (Section 4 and Appendix B, Table 8).
+
+The architectural twist is **how** the text stream writes (Section 3.2 and Appendix D). Instead of generating one token at a time (autoregressive) or unmasking the entire answer at once (full-sequence diffusion), UniFlux slices the target response—reasoning trace plus final answer—into fixed **32-token blocks**:
+
+- **Causal across blocks**: tokens in block `m` can attend to the image tokens, the query tokens, and all previously completed blocks `1 .. m-1`, while future blocks are strictly masked (Appendix D, Figure 11). This preserves a stable reasoning trajectory and allows variable-length answers.
+- **Parallel discrete flow within the active block**: during training, tokens inside the active block are randomly replaced by `[MASK]` at a continuous corruption level between 0 and 1, and the model predicts the clean tokens at masked positions via cross-entropy (Equation 1). At inference, each 32-token block starts fully masked and is refined in just **5 tau-leaping denoising steps** before being committed as fixed context for the next block (Appendix A, Table 7).
+- **Exact block-wise factorization**: Appendix D proves that if the per-block conditional posterior and continuous-time Markov chain transitions are exact, the block-wise chain rule introduces zero probabilistic approximation error relative to the joint data distribution.
+
+Does FLUX's pretrained visual-text backbone actually supply useful understanding features, or is Stage I just brute-forcing a 9B network on 85M examples? Table 5 runs a decisive control under matched Stage-I data and compute:
+
+- **Frozen pretrained backbone** (training *only* answer embeddings and the vocabulary head) scores **31.04** on MMMU and **35.02** on MathVista, versus **9.44** and **6.67** for a **frozen randomly initialized backbone**.
+- Under Stage-I LoRA, pretrained initialization reaches **62.03** MMMU and **66.29** MathVista—outperforming even a **randomly initialized MM-DiT trained in full** (**37.49** MMMU / **40.15** MathVista) by roughly **65% relative** on both reasoning benchmarks, while also beating it on GenEval (**0.79** vs. **0.68**) and DPG-Bench (**82.29** vs. **70.14**).
+
+Layer-wise ImageNet linear/two-layer probing (Appendix H, Figure 14) reinforces the story: pretrained FLUX representations already carry decodable class semantics in deeper single-stream layers, and Stage I + Stage II progressively raise semantic separability across nearly every layer.
+
+![Figure 3 from arXiv 2612.06439 detailing UniFlux Stage I LoRA + block-wise discrete flow matching and Stage II X-GRPO cross-modal alignment](/arxiv-visuals/arxiv-uniflux-flux-learns-to-write/fig3-architecture.png)
+
+*Figure 3 (reproduced from [Susladkar et al., 2026](https://arxiv.org/abs/2612.06439)): Left (Stage I): Text-stream LoRA adapters, trainable answer embeddings, and an MLP vocabulary head train over masked reasoning and answer blocks while keeping FLUX's backbone frozen. Right (Stage II): LoRA weights are merged for full-model X-GRPO; each of `G_T` text responses is converted by a VLM into an image prompt and redrawn `G_I` times, coupling normalized text and image rewards into a single positive-gated advantage.*
+
+### Stage II: X-GRPO and Positive-Gated Multiplicative Credit
+
+Supervised Stage I teaches UniFlux to mimic reference traces, but never tests whether its *own* sampled reasoning is visually grounded—and on GenEval, Stage-I-only actually dips slightly from pretrained FLUX.2-Klein's `0.81` to `0.79` (Tables 3–4). Stage II merges the LoRA adapters into the backbone and fine-tunes the **full multimodal model** for **3,000 optimizer steps** (`1,536` prompts per effective batch, Muon optimizer; Appendix A, Table 6) with **X-GRPO** (Section 3.2 and Appendix G):
+
+1. **Hierarchical rollouts (Algorithm 1)**: For each `(image, query)` pair, UniFlux samples **`G_T = 8` text responses** (5 tau-leaping steps per 32-token block, up to 768 tokens). A language-side VLM judge scores each response (`R_T`) on answer correctness, visual grounding, reasoning validity, completeness, and formatting minus hallucination and verbosity penalties (Appendix F, Figure 12).
+2. **Regeneration feedback**: A VLM instruction generator converts each response into an image-generation instruction, and UniFlux's *own* text-to-image pathway renders **`G_I = 8` images per instruction** (`40` Euler-Ancestral steps)—producing **64 generated images per input prompt**. Each image receives an image-side reward (`R_I`) combining perceptual quality (**HPSv3**), text-image alignment (**SigLIP**), and a **VLM faithfulness judge** comparing the regenerated image against the original image and instruction (Appendix F, Figure 13).
+3. **Positive-gated multiplicative advantage (Equation 2 and Appendix G.2)**: Text rewards are standardized across the 8 responses (subtract group mean, divide by group standard deviation) to get a text advantage; image rewards are standardized across all 64 images to get an image advantage. Instead of adding them or multiplying their signed values, X-GRPO clamps both advantages at zero before multiplying them (with stop-gradient):
+
+   *Coupled advantage = max(text advantage, 0) × max(image advantage, 0).*
+
+Why is that tiny zero-clamp so critical? Suppose a rollout produces a *terrible* text answer (text advantage `-1.5`) that leads to a *terrible* regenerated image (image advantage `-1.2`). A naive **signed product** multiplies two negatives and yields `+1.8`—actively rewarding failure! An **additive sum** lets a fluent-but-ungrounded answer or a pretty-but-off-prompt image sneak through with net positive weight. Positive gating guarantees that **positive gradient credit flows if and only if both reasoning quality and image regeneration fidelity beat their group baselines** (Proposition in Appendix G.2). Both the text policy (via recorded discrete flow transitions) and the image policy (via stochastic image transitions) share this exact coupled advantage inside a PPO-clipped objective with KL regularization toward the frozen Stage-I reference policy (Equation 3, Algorithm 2).
+
+### What the Numbers Show Across 11 Benchmarks
+
+Evaluating across six single-image understanding/reasoning benchmarks (Table 1), two multi-image benchmarks (Table 2), OCRBenchV2 (Table 12), and two text-to-image benchmarks (Tables 3, 13, 14), UniFlux delivers broad gains on both sides of the house:
+
+- **Single-image understanding & reasoning (Table 1)**:
+  - **UniFlux-9B** (FLUX.2-Klein) scores **73.33** COCO CIDEr, **76.78** VQAv2, **1472** MME-P, **73.17** GQA, **68.82** MMMU (**+16.47%** relative over MammothModa2's 59.09), and **80.43** MathVista (within 0.75 points of MammothModa2's 81.18). It even edges out the strongest understanding-only reasoning baseline in the table, **MiniCPM-o-4.5 (Instruct)**, by +1.22 points on MMMU (67.60) and +0.33 on MathVista (80.10).
+  - **UniFlux-32B** (FLUX.2-dev) lifts every single metric, leading all evaluated models—unified or understanding-only—on five of six benchmarks: **80.24** COCO, **82.18** VQAv2, **79.09** GQA, **74.05** MMMU, and **84.56** MathVista. On MME-P, its **1544.0** leads all unified models, though understanding-only **InternVL3-8B** still leads overall at **1748.00**.
+- **Multi-image reasoning (Table 2)** and **OCR (Appendix J, Table 12)**: UniFlux-9B scores **50.19** on MUIRBench and **55.01** on MMIU (**+26.04%** and **+30.08%** relative over MammothModa2's 39.82 / 42.29). On OCRBenchV2, UniFlux leads overall at **56.8** average (winning 6 of 8 subcategories), ahead of MammothModa2 (56.1), BAGEL (52.2), Gemini Pro (51.9), and Qwen2.5-VL-7B (46.7).
+- **Text-to-image generation (Table 3 and Appendix K)**: Rather than degrading the generator, X-GRPO *improves* FLUX.2-Klein 9B from **0.81 → 0.91** on GenEval (**+12.35%** relative; beating Flow-GRPO at 0.89 and BAGEL at 0.89) and **83.31 → 90.08** on DPGBench (**+8.13%** relative; beating BAGEL at 87.74 and MammothModa2 at 87.53). Category breakdowns show dramatic jumps in GenEval counting (**0.83 → 0.95**), position (**0.48 → 0.76**), and DPGBench relational fidelity (**82.78 → 96.27**, +13.49 points).
+- **Ablations confirm every piece pulls weight (Table 4)**: On UniFlux-9B (MMMU / GenEval), dropping X-GRPO falls from **68.82 / 0.91** to **62.03 / 0.79**. Understanding-only GRPO gets **66.54 / 0.85**; image-only GRPO gets **63.22 / 0.85**. Replacing positive-gated multiplication with additive advantages drops to **64.03 / 0.86**, normalized reward sum to **64.01 / 0.83**, and signed product to **63.12 / 0.82**. Removing intermediate thinking drops to **64.12 / 0.84**, and replacing 32-token block diffusion with full-sequence denoising drops to **65.37 / 0.84**.
+- **X-GRPO transfers beyond FLUX (Appendix I.5, Table 11)**: Applying X-GRPO to four other unified architectures—**BAGEL**, **Show-o2-7B**, **OneFlow-8B**, and **LLaDA2.0-Uni**—beats independent Joint GRPO in **all 20 out of 20** benchmark comparisons (+2.14 to +4.00 points on MMMU, +2.70 to +6.39 on MathVista, +28 to +78 on MME, +0.02 to +0.03 on GenEval, and +2.13 to +3.07 on DPG-Bench).
+
+## Core Concepts
+
+- **Implicit Image-to-Text Pathway in MM-DiTs (Section 3.1)**: Because MM-DiTs run joint self-attention over concatenated image and text tokens, textual hidden states continually absorb visual cues across layers even during pure image-generation pretraining; UniFlux exposes this representation by extending the text stream to the final layer and adding a vocabulary head.
+- **Block-Wise Discrete Flow Matching (Section 3.2 & Appendix D)**: A hybrid decoding scheme that partitions a text response into fixed blocks (`32` tokens by default)—enforcing strict causal attention *across* completed blocks while unmasking tokens *inside* the active block in parallel via continuous-time discrete flow matching (`5` tau-leaping steps per block).
+- **X-GRPO (Cross-Modal Group Relative Policy Optimization, Section 3.2 & Appendix G)**: An online RL objective that rolls out `G_T` reasoning traces and `G_I` regenerated images per trace from a shared policy, normalizes language and image rewards within their respective groups, and updates both pathways under a shared cross-modal advantage.
+- **Positive-Gated Multiplicative Credit (Equation 2 & Appendix G.2)**: Coupling normalized text and image advantages as `max(A_T, 0) * max(A_I, 0)` so neither a below-average pair (negative × negative) nor a one-sided success (fluent hallucination or off-prompt aesthetic image) receives positive reinforcement.
+
+## The Insight
+
+Most unified multimodal systems start from an autoregressive language model and struggle to bolt high-fidelity image synthesis onto it—fighting conflicting objectives or paying heavy visual-token costs. UniFlux flips the starting point and validates two deeper insights.
+
+First, **bidirectional MM-DiT image generators already did a large share of visual-semantic alignment for free**: even with the entire 9B backbone frozen, simply teaching a token embedding and vocabulary head to read FLUX's final text stream unlocks **31.04** MMMU and **35.02** MathVista (over 3× to 5× a random frozen backbone; Table 5). Second, **cross-modal cycle consistency works much better as a gated credit filter than as an additive bonus**: letting image regeneration audit text reasoning—and granting positive credit *only* when both modalities outperform their group average—simultaneously sharpens visual reasoning and pushes image generation past single-modality Flow-GRPO across five different unified architectures (Tables 3, 4, and 11).
+
+## A Critical Reading
+
+The empirical story is compelling, and the authors deserve credit for thorough ablations and candid appendix disclosures—which also reveal five important caveats a careful reader should weigh:
+
+1. **The "9B" and "32B" labels exclude giant frozen text encoders (Appendix A)**: Table 1 lists UniFlux as `9B` and `32B`, counting only the MM-DiT backbones. Buried in Appendix A ("Parameter accounting"), the authors disclose that UniFlux-9B relies on a frozen **Qwen3-8B** (~8.2B parameters) text encoder, and UniFlux-32B relies on a frozen **Mistral-Small-3.2-24B-Instruct-2506** (~24B parameters) encoder. Even though query features can be cached during offline Stage-I training, any live user query in deployment requires running a ~**17.2B** or ~**56B** total system—making comparisons against 7B–9B standalone understanding models less apples-to-apples than Table 1's parameter column implies.
+2. **Stage II carries heavy rollout cost and external frontier-VLM dependence (Appendix A, E, I.2)**: Each Stage-II optimizer step processes `1,536` prompts × `64` regenerated images = **98,304** 40-step image generations plus `12,288` text rollouts—repeated across **3,000** steps—yet total GPU-hours and wall-clock training cost are omitted. Moreover, X-GRPO leans on external VLM judges and an instruction generator (`G_psi`). Switching the VLM judge from default **Gemini-3.5 Pro** (`68.82` MMMU / `0.91` GenEval) to open-weight or smaller judges (**Qwen3.6 35B**, **Nemotron-3 30B**, **GPT-5.1 Mini**) costs **1.30–2.04 MMMU points** and **0.02–0.04 GenEval** (Table 10), and removing the source image from `G_psi` drops MMMU by **1.94 points** and GenEval by **0.03** (Table 4). To their credit, Appendix E (Table 9) verifies on 100 paired perturbations that minimally wrong responses still tank instruction accuracy (`89% → 45%`) and generated-image accuracy (`92% → 34%`) even when `G_psi` sees the source image—reducing, though not completely eliminating, the risk of source-image leakage.
+3. **An awkward mismatch between inference speed and reasoning accuracy (Figure 9 & Appendix I.1)**: Block-wise decoding needs **three classifier-free guidance forward passes** per denoising step (full conditioning, null image, and no prefix history; Equation 4). At the default **300-token** budget (batch size 4), UniFlux takes **47 s** versus **28 s** for autoregressive **Qwen2.5-VL-7B**—roughly **1.68× slower**. UniFlux only beats Qwen on latency at **1,024–2,048 tokens** (`96 s` vs. `113 s`, `-15.0%`; `177 s` vs. `209 s`, `-15.3%`). Yet Appendix I.1 (Figure 15) shows that UniFlux's accuracy peaks at **512 tokens** (`68.91%` MMMU / `81.01%` MathVista, barely above 300 tokens at +25.5% extra time) and **drops below the 300-token score at 768 and 1,024 tokens**. In short, the long-sequence regime where block diffusion becomes faster is currently a regime where its reasoning accuracy degrades.
+4. **Zeroing all non-positive pairs removes explicit negative repulsion (Appendix G.2)**: Positive-gated multiplication (`max(A_T, 0) * max(A_I, 0)`) elegantly prevents the negative-times-negative sign flip, but it also assigns *zero* weight to pairs where text is great and image fails—or where both fail—relying solely on boosting jointly good rollouts plus KL regularization rather than pushing probability mass down on specific failure modes. Whether adding a bounded negative penalty for discordant pairs helps remains untested.
+5. **Remaining fine-grained precision and spatial-composition gaps (Appendix K & L)**: Detailed GenEval scores (Table 13) show UniFlux still lags MammothModa2 on **position** (`0.76` vs. `0.90`) and **attribute binding** (`0.75` vs. `0.82`). And Appendix L candidly notes that image-to-text-to-image cycle consistency preserves coarse semantics rather than exact symbolic or numerical fidelity—including a chart example (Figure 21) where UniFlux describes the right extraction steps yet reads `10%` instead of an explicitly labeled `10.1%`.
+
+## What You Can Use
+
+- **Don't throw away the non-target stream in joint-attention backbones**: If you already serve or fine-tune a pretrained MM-DiT (FLUX, SD3-style) for generation, its final-layer text stream is not dead weight—attaching LoRA (`r = 64`) plus a vocabulary head lets you unlock multimodal captioning, OCR, and visual QA on the same backbone instead of maintaining two completely separate models, and final-layer features beat intermediate layers by nearly 9 MMMU points (Appendix I.3).
+- **Use block-wise discrete flow (`32`-token blocks) over full-sequence diffusion for structured text**: Whenever you apply discrete diffusion or flow matching to multi-step reasoning or variable-length outputs, partitioning into 32-token causal blocks prevents the coherence collapse of full-sequence denoising (+3.45 MMMU and +0.07 GenEval in Table 4), though you should profile CFG overhead before expecting speedups under ~768 tokens.
+- **Steal positive-gated multiplicative advantages for any dual-reward RL pipeline**: Even if you never touch FLUX—say you are training an agent, code generator, or multimodal policy with two distinct reward signals (e.g., correctness and grounding, or plan quality and execution verification)—watch out for both additive gaming (one metric hiding failure in the other) and signed-product inversion (`negative × negative = positive`). Clamping separately normalized group advantages at zero before multiplying (`max(A_1, 0) * max(A_2, 0)`) is a drop-in two-line change that improved **20/20** cross-architecture comparisons in Table 11.
+:::
+
+:::zh
+**论文**：[2612.06439](https://arxiv.org/abs/2612.06439) — *Flux Learns to Write*
+**作者**：Onkar Susladkar、Tushar Prakash、Kiet A. Nguyen、Adheesh Sunil Juvekar、Tianjiao Yu、Yifan Shen、Sparsh Mittal、Inderjit S Dhillon、Xiaochen Zhao、Ismini Lourentzou（伊利诺伊大学厄巴纳-香槟分校、印度理工学院鲁尔基分校、Google、字节跳动）
+**分类**：cs.CV
+**阅读范围**：已通读原始 arXiv HTML 全文（`https://arxiv.org/html/2612.06439`，755,374 字节；摘要、第 1–6 节与附录 A–L 完整阅读，未节选）。图 1 与图 3 经视觉检视并附于下文；其余配图结合图注与正文阅读，表 1–14 均直接核对自源码。
+
+## 问题
+
+打开像 **FLUX** 或 **Stable Diffusion 3** 这样的新一代文生图骨干——也就是**多模态扩散 Transformer（MM-DiT）**——你会发现一件挺可惜的浪费（第 1 节、第 3.1 节）。
+早年的 U-Net 或单向 DiT 模型里，文本编码只是“单向喊话”，只管指挥图像潜变量去噪，自己却听不到画面的任何反馈。
+而 MM-DiT 把图像 token 和文本 token 放进同一个联合注意力层里双向对话：图像去噪的每一步，文本状态也在反向吸收画面里正在成形的物体、属性与空间关系。
+可到了最后一层，原生 MM-DiT 只给图像流接了一个输出头，把已经攒了一肚子视觉语义的文本流随手丢掉了。
+
+与此同时，想做一个“既能看图理解、又能按字生图”的**统一多模态模型**，过去三条路线各有硬伤（第 1、2 节）：
+
+1. **全自回归路线**（Chameleon、Emu3、Janus-Pro）：目标统一，但高分辨率图像切成成千上万个离散 token 逐个预测，推理太慢。
+2. **混合路线：文本自回归 + 图像扩散/流匹配**（Show-o2、Transfusion、BAGEL、MammothModa2）：画图快了，可两种模态优化的是两套截然不同的损失函数，容易各自为战。
+3. **全扩散 / 离散流路线**（D-DiT、UniDisc、Muddit、MMaDA、FUDOKI）：虽然统一了生成范式，但文本端往往采用**整句一次性去噪**——输出长度受限、缺乏严格的因果推进，很难像链式思考那样一步步累积视觉证据而不前后打架。
+
+更棘手的是，即便把理解头和生图头塞进同一套权重里，两边也未必对齐：没有视觉反馈把关，模型完全可能写出“语法通顺但瞎编画面细节”的回答，或者画出“画面精美却漏掉关键提示约束”的图片（第 1 节）。
+能不能直接唤醒 FLUX 内部那条沉睡的文本流，让它开口写出连贯的长推理，并且用它自己“画图的手”来校验它“写字的手”？
+
+## 翻译
+
+Susladkar 等人提出的 **UniFlux**，给出了一个不外挂独立自回归大语言模型解码器的两阶段方案，直接把预训练的 **FLUX.2-Klein（9B）** 和 **FLUX.2-dev（32B）** 改造成“读写画一体”的统一多模态模型（第 3.2 节）。
+
+打个比方：这就像一位画了多年商业插画的画师，天天对照参考图和文案改构图，眼睛早就练出了极细的观察力，只是一直闭着嘴没练过口头表达。
+UniFlux 分两步教这位画师：第一步，**给它装上声带，并且教它“按小段顺着往下说，每一小段内部并行斟酌词句”**；第二步，**玩一轮“你描述、自己重画”的强化学习闭环——只有当口头推理本身答对了、而且拿这份推理重画出来的图也忠实还原了原图，才同时奖赏写与画两条通路**。
+
+![arXiv 2612.06439 图 1：UniFlux 用块级离散流匹配生成长推理，并通过 X-GRPO 将重绘图像的视觉反馈回传给文本推理](/arxiv-visuals/arxiv-uniflux-flux-learns-to-write/fig1-teaser.png)
+
+*图 1（引自 [Susladkar et al., 2026](https://arxiv.org/abs/2612.06439)）：左侧展示块级离散流匹配（每 32 个 token 为一块，块间因果、块内并行去噪），将预训练生图模型改造成多步视觉推理器；右侧展示 X-GRPO 将每条候选回答转为生图指令并用自身连续流匹配通路重绘，借图文双侧奖励联合对齐。*
+
+### 第一阶段：块级离散流匹配 + LoRA，唤醒沉睡的文本流
+
+在预训练 FLUX 的架构里，前面是双流块（图像与文本各有投影但在联合注意力里交互），后面是单流块（拼接成统一序列）。
+UniFlux 把文本流一路延展贯通到 **MM-DiT 的最末一层**——附录 I.3 的消融证明深度很关键：从第 6 层、第 12 层到最末层提取文本特征，MMMU 得分依次从 **59.83** 升至 **63.54** 再跃升到 **68.82**——然后在末端挂上一套可训练的回答词嵌入和词表投影头（MLP `g_T`）（第 3.2 节、图 3）。
+
+为了不破坏 FLUX 原先的画图底子，第一阶段冻结预训练主干，只训练覆盖 Q/K/V/Out/In 投影的 **LoRA 适配器**（秩 `r = 64`、缩放系数 `alpha = 16`）以及回答词嵌入与词表头，在约 **8,500 万条**多模态样本上训 **15,000 步**（有效全局批大小 2,560；附录 A 表 6 与附录 B 表 8）：包括 5,000 万条生成-理解对齐数据（4,500 万文本目标 + 500 万文生图）、1,500 万条视觉指令微调数据、2,000 万条视觉推理数据（含 200 万条经筛选的 GPT-4V 思维链），外加 72.1 万条 Mantis-Instruct 多图交错对话数据。
+
+最核心的设计在文本解码方式——**块级离散流匹配（Block-Wise Discrete Flow Matching）**（第 3.2 节、附录 D）：把包含推理过程与最终答案的整段回复切成每块 **32 个 token** 的连续分块：
+
+- **块与块之间严格因果**：生成第 `m` 块时，块内每个位置都能看到图像 token、用户提问以及前面已经定稿的所有块 `1 .. m-1`，但看不到任何未来块（附录 D 图 11）。这样既能像自回归一样稳稳推进长思维链，又能按需停笔、实现变长输出。
+- **单个活跃块内部并行流匹配**：训练时只把当前活跃块按随机比例替换为 `[MASK]` 掩码，监督模型还原被遮住的干净 token（式 1）；推理时，每个 32-token 块从全掩码起步，只需 **5 步** `tau-leaping` 采样就能并行去噪定稿，然后锁定并入上文，进入下一块（附录 A 表 7）。
+- **无近似误差的链式分解**：附录 D 给出了严格的一致性证明——只要块内条件后验与连续时间马尔可夫链（CTMC）转移精确，块级分解本身不引入任何概率近似误差。
+
+那么问题来了：第一阶段做出来的理解能力，到底是因为 FLUX 预训练里真的藏着视觉语义，还是单纯靠 8,500 万数据硬训出来的？
+表 5 在同等数据和算力预算下做了一组极有说服力的对照实验：
+
+- **完全冻结主干**（只训回答词嵌入和词表头）：预训练 FLUX 骨干直接拿到 **31.04**（MMMU）和 **35.02**（MathVista），而随机初始化的冻结骨干只有 **9.44** 和 **6.67**。
+- **第一阶段 LoRA 对照**：预训练 + LoRA 拿到 **62.03**（MMMU）和 **66.29**（MathVista），甚至比**把随机初始化 MM-DiT 全部权重放开全量训练**的结果（**37.49 / 40.15**）相对高出约 **65%**，同时在生图指标 GenEval（**0.79** 对 **0.68**）与 DPG-Bench（**82.29** 对 **70.14**）上也大幅领先。
+
+附录 H（图 14）的逐层 ImageNet 探针进一步佐证：预训练 FLUX 在更深的单流块里原本就存在可线性/双层解码的类别语义，经过第一、二阶段训练后，几乎所有深度的语义可分性都持续抬升。
+
+![arXiv 2612.06439 图 3：UniFlux 两阶段完整框架——左为阶段一 LoRA 与块级离散流匹配，右为阶段二全模型 X-GRPO 跨模态对齐](/arxiv-visuals/arxiv-uniflux-flux-learns-to-write/fig3-architecture.png)
+
+*图 3（引自 [Susladkar et al., 2026](https://arxiv.org/abs/2612.06439)）：左侧（阶段一）冻结主干，通过文本流 LoRA、回答嵌入与词表 MLP 头以块级掩码监督训练视觉理解；右侧（阶段二）合并 LoRA 做全模型 X-GRPO，从同一输入采样多条文本回答并经 VLM 转成生图指令重绘多图，将标准化后的图文优势耦合后反传给共享策略。*
+
+### 第二阶段：X-GRPO 与“正向门控乘法”信用分配
+
+只靠第一阶段有监督微调还不够：一方面，模型没检验过自己采样出的推理是否真的扎根画面；另一方面，单做第一阶段时，生图指标 GenEval 甚至从基座 FLUX.2-Klein 的 `0.81` 微跌到了 `0.79`（表 3、表 4）。
+于是第二阶段把第一阶段的 LoRA 合并回主干，用 **Muon 优化器**对**全量多模态模型**跑 **3,000 步**跨模态强化学习 **X-GRPO**（有效批大小 1,536 条提示词；附录 A 表 6、附录 G）：
+
+1. **层级式双模态采样（算法 1）**：对每对 `(原图, 提问)`，先用理解通路采样 **`G_T = 8` 条候选回答**（每块 5 步，最长 768 token），由语言侧多模态大模型裁判从答案正确性、视觉依据、推理有效性、完整性、格式遵循五个维度打分，并扣除幻觉与啰嗦惩罚，得到文本奖励 `R_T`（附录 F 图 12）。
+2. **以画验文的闭环反馈**：用一个 VLM 指令生成器把每条回答改写成生图提示词，再让 UniFlux 自己的文生图通路为每条提示词重绘 **`G_I = 8` 张图**（40 步 Euler-Ancestral 采样）——也就是**每道题展开出 64 张生成图**。每张图由三项指标联合打分得到图像奖励 `R_I`：感知质量（**HPSv3**）、图文语义对齐（**SigLIP**），以及对照原图核查语义忠实度的**图像侧 VLM 裁判**（附录 F 图 13）。
+3. **正向门控乘法优势（式 2、附录 G.2）**：先按 GRPO 做法分别在组内做标准化——文本奖励在 8 条回答内减均值除标准差得到文本优势，图像奖励在 64 张图内标准化得到图像优势。接着作者没有简单相加，也没有直接带符号相乘，而是**先把两边优势都对 0 取截断，再相乘**（并加 stop-gradient）：
+
+   *共享跨模态优势 = max(文本优势, 0) × max(图像优势, 0)。*
+
+别小看这个 `max(..., 0)` 门控。
+假设某条回答胡说八道（文本优势 `-1.5`），按它重画出来的图也一塌糊涂（图像优势 `-1.2`）：如果直接用**带符号乘积**，负负得正变成 `+1.8`，反而把双向惨败当成榜样来强化！
+如果用**加法耦合**，一条“答非所问但画得极美”或者“靠猜蒙对答案但没抓住画面细节”的样本仍可能拿到正权重混过去。
+而正向门控保证了严格的单向门槛：**当且仅当一条推理和它重绘出的图像双双高于各自组内平均线时，正向梯度信用才会同时奖赏文本与图像两条通路**（附录 G.2 命题证明）。随后两条通路共用这份耦合优势，在带 KL 正则（锚定冻结的一阶段模型）的 PPO 裁剪目标下联合更新共享权重（式 3、算法 2）。
+
+### 11 项基准测试的核心战果
+
+横跨 6 项单图理解/推理基准（表 1）、2 项多图理解基准（表 2）、OCRBenchV2（表 12）以及 2 项文生图基准（表 3、13、14），UniFlux 交出了一份“读写画同时涨分”的成绩单：
+
+- **单图理解与多模态推理（表 1）**：
+  - **UniFlux-9B**（FLUX.2-Klein）在 COCO CIDEr 拿到 **73.33**、VQAv2 **76.78**、MME-P **1472**、GQA **73.17**、MMMU **68.82**（相对 MammothModa2 的 59.09 提升 **16.47%**）、MathVista **80.43**（距 MammothModa2 的 81.18 仅差 0.75 分）；两项推理均小幅反超表内最强的纯理解基线 **MiniCPM-o-4.5（Instruct）**（MMMU 67.60、MathVista 80.10）。
+  - **UniFlux-32B**（FLUX.2-dev）六项全面继续拉升，在五项上拿下全场第一（含纯理解模型）：COCO **80.24**、VQAv2 **82.18**、GQA **79.09**、MMMU **74.05**、MathVista **84.56**；MME-P 拿到 **1544.0** 领跑所有统一模型（纯理解的 **InternVL3-8B** 仍以 **1748.00** 保持总第一）。
+- **多图推理（表 2）与 OCR（附录 J 表 12）**：UniFlux-9B 在 MUIRBench 与 MMIU 分别拿到 **50.19** 和 **55.01**（相对 MammothModa2 的 39.82 / 42.29 分别提高 **26.04%** 和 **30.08%**）；在 OCRBenchV2 上以 **56.8** 的均分拿下 8 个子类中的 6 项第一，领先 MammothModa2（56.1）、BAGEL（52.2）、Gemini Pro（51.9）和 Qwen2.5-VL-7B（46.7）。
+- **文生图反哺增强（表 3 与附录 K）**：经过 X-GRPO，UniFlux-9B 不仅没把画功训废，反而把 FLUX.2-Klein 9B 的 GenEval 从 **0.81 推到 0.91**（相对 **+12.35%**，高于单模态强化学习 Flow-GRPO 的 0.89 与统一模型 BAGEL 的 0.89），把 DPGBench 从 **83.31 推到 90.08**（相对 **+8.13%**，高于 BAGEL 的 87.74 与 MammothModa2 的 87.53）。拆开子项看，GenEval 计数从 **0.83 → 0.95**、空间位置从 **0.48 → 0.76**，DPGBench 关系忠实度从 **82.78 飙升到 96.27**（+13.49 分）。
+- **关键消融（表 4，MMMU / GenEval）**：完整 UniFlux-9B 为 **68.82 / 0.91**；去掉 X-GRPO 退回阶段一则跌到 **62.03 / 0.79**；只训理解 GRPO 为 **66.54 / 0.85**，只训生图 GRPO 为 **63.22 / 0.85**；换成加法优势降到 **64.03 / 0.86**，奖励相加再归一化为 **64.01 / 0.83**，直接带符号相乘更是跌到 **63.12 / 0.82**；去掉中间思考链跌到 **64.12 / 0.84**，把 32-token 块扩散换成整句一次性去噪则降到 **65.37 / 0.84**。
+- **跨架构泛化（附录 I.5 表 11）**：把 X-GRPO 搬到 **BAGEL**、**Show-o2-7B**、**OneFlow-8B**、**LLaDA2.0-Uni** 四个完全不同的统一架构上，在全部 **20/20** 项对比中稳压独立双模态 Joint GRPO（MMMU +2.14 至 +4.00、MathVista +2.70 至 +6.39、MME +28 至 +78、GenEval +0.02 至 +0.03、DPG-Bench +2.13 至 +3.07）。
+
+## 核心概念
+
+- **MM-DiT 的隐式图到文通路（第 3.1 节）**：多模态扩散 Transformer 让图像与文本 token 在每一层共享联合注意力，因此即便是纯文生图预训练模型，其深层文本流也早已沉淀了细粒度的视觉语义；UniFlux 通过将文本流延展到末层并加装词表头，直接把这层隐式理解显性化。
+- **块级离散流匹配（第 3.2 节、附录 D）**：把回答切成固定长度（默认 32 token）的块，块间用因果注意力保持长推理连贯与变长输出，块内用离散流匹配并行去噪（每块 5 步 `tau-leaping`），在自回归与整句扩散之间取得平衡。
+- **X-GRPO（跨模态组相对策略优化，第 3.2 节、附录 G）**：同一共享策略先采样 `G_T` 条文本推理，再按推理重绘 `G_I` 张图像，将语言侧与图像侧的组内标准化优势耦合后同步更新理解与生成两条通路。
+- **正向门控乘法信用（式 2、附录 G.2）**：以 `max(文本优势, 0) × max(图像优势, 0)` 构造共享优势，既杜绝了“负负得正”给双向差生发奖，也堵住了单侧刷分（会编故事但漏画面细节，或画得好看但偏题）的漏洞。
+
+## 洞见
+
+过去做统一多模态，主流思路几乎都是“从自回归语言模型出发，硬往里塞一个图像生成器”，结果要么受制于视觉自回归的高延迟，要么陷入跨模态目标冲突。UniFlux 反其道而行之，顺手验证了两条很锋利的判断。
+
+第一，**双向注意力的生图扩散模型，其实早就把很大一部分“看懂世界”的功课免费做完了**：哪怕把 9B 主干完全冻死，只教一个词表头去“读懂”FLUX 末层文本流，就能拿到 31.04 的 MMMU 与 35.02 的 MathVista，是同条件随机主干的 3 到 5 倍（表 5）。
+第二，**循环一致性用来做“门控过滤器”，威力远大于做成“加法附加分”**：把图像重绘当作文本推理的视觉考官，并规定只有双科齐过线才发正奖，不仅堵死了“口嗨式视觉推理”，还反过来把生图对齐推到了超越纯图像强化学习（Flow-GRPO）的水平，而且这套机制在 5 种统一架构上全部奏效（表 3、4、11）。
+
+## 博导审稿
+
+这篇论文的实验扎实、消融细致，附录也坦诚披露了不少关键细节——正因如此，顺着附录细读，也能挑出五处非常值得审慎看待的边界：
+
+1. **“9B”与“32B”的参数口径，没有把庞大的冻结文本编码器算进去（附录 A）**：表 1 给 UniFlux 标注的 `9B` 和 `32B` 仅统计 MM-DiT 主干。直到附录 A 的“Parameter accounting”才明确写明：UniFlux-9B 外挂了冻结的 **Qwen3-8B**（约 8.2B）作文本编码器，UniFlux-32B 外挂了 **Mistral-Small-3.2-24B-Instruct-2506**（约 24B）。虽然第一阶段训练时可以提前缓存提问特征、解码阶段不再跑编码器，但线上只要来了新问题，实际部署要扛的是 **~17.2B** 和 **~56B** 的总盘子——拿表 1 里“9B”直接对标 7B–9B 纯理解单模型，算力与显存门槛并不完全对等。
+2. **第二阶段采样开销惊人，且重度依赖外部旗舰 VLM 裁判（附录 A、E、I.2）**：X-GRPO 每更新 1 步，要在 1,536 条提示词上滚出 `1,536 × 64 = 98,304` 次 40 步生图采样外加 `12,288` 次文本采样，全程跑满 3,000 步——但全文没有给出总 GPU 小时数和训练耗费。同时，效果对裁判模型颇为敏感：把默认的 **Gemini-3.5 Pro**（68.82 MMMU / 0.91 GenEval）换成 **Qwen3.6 35B**、**Nemotron-3 30B** 或 **GPT-5.1 Mini**，MMMU 会掉 **1.30–2.04 分**，GenEval 掉 **0.02–0.04**（表 10）；若不让指令生成器 `G_psi` 直接看原图，MMMU 也会掉 **1.94 分**、GenEval 掉 **0.03**（表 4）。值得肯定的是，附录 E（表 9）在 100 组配对微调测试里证明：哪怕 `G_psi` 看得到原图，只要把正确回答微改成错误回答，指令事实准确率仍会从 **89% 暴跌到 45%**，重绘图准确率从 **92% 跌到 34%**，说明视觉反馈并未完全沦为原图抄答案，但外部强裁判的红利依然清晰可见。
+3. **推理速度优势与准确率甜点区正好错位（图 9、附录 I.1）**：块级流匹配在推理时每一步需要跑 **3 路无分类器引导（CFG）前向**（完整条件、空图像、无历史前缀；式 4）。在默认的 **300 token** 预算下（batch size 4），UniFlux 耗时 **47 秒**，反而是自回归模型 **Qwen2.5-VL-7B（28 秒）的 1.68 倍**；直到 **1,024–2,048 token** 区间，块并行才真正跑赢自回归（96 秒对 113 秒，快 15.0%；177 秒对 209 秒，快 15.3%）。可尴尬的是，附录 I.1（图 15）显示 UniFlux 的准确率在 **512 token** 见顶（68.91% MMMU / 81.01% MathVista，仅比 300 token 高 0.09 与 0.58 分，耗时却多 25.5%），到了 **768 和 1,024 token 准确率反而跌破 300 token 的水平**。也就是说，它跑得更快的那段超长输出区间，恰恰是它推理开始变钝的区间。
+4. **把所有非正组合一律归零，放弃了显式负反馈（附录 G.2）**：正向门控巧妙避开了“负负得正”，但同时也把“文好图差”“文差图好”“双差”统统乘成了 0，优化完全靠拔高“双优样本”再配 KL 约束来隐式压低坏样本。如果对明显冲突的坏样本加上受限的负向惩罚，会不会收敛更稳、上限更高，论文尚未探讨。
+5. **空间构图、属性绑定与数值精度仍有短板（附录 K、L）**：GenEval 细项（表 13）里，UniFlux 的**空间位置（0.76）**与**属性绑定（0.75）**仍落后于 MammothModa2（0.90 与 0.82）；附录 L 也坦白展示，图→文→图循环保住的是宏观语义而非精确符号与像素（例如图 21 的柱状图题里，模型推理步骤写得有模有样，却把图上明明白白标着的 `10.1%` 读成了 `10%`）。
+
+## 启发
+
+- **别白白丢掉联合注意力主干里“另一半”的隐藏流**：如果你手头已经在部署或微调 FLUX、SD3 这类 MM-DiT 生图模型，它最末层的文本流其实是座现成的视觉语义富矿——用 rank 64 的 LoRA 加一个词表头，就能在同一套骨干上长出看图问答与 OCR 能力，而且记得从**最末层**而非中间层引出特征（附录 I.3 相差近 9 个 MMMU 点）。
+- **做结构化长文本扩散，优先选“小块因果 + 块内并行”**：无论是不是多模态，只要想用离散扩散或流匹配生成带思维链的变长文本，用 32-token 块级因果替代整句去噪能明显保住连贯性（表 4 差出 3.45 分 MMMU）；但上线前务必先测清楚多路 CFG 带来的短文本延迟账，别默认“并行扩散一定比自回归快”。
+- **把“正向门控乘法优势”借用到任何双奖励强化学习任务里**：哪怕你不碰扩散模型，只要你在做代码生成、智能体规划或多模态对齐，且同时手握两路互补奖励（例如“结果正确性 + 过程依据”或“规划质量 + 执行验证”），都可以直接警惕“加法刷偏科”和“带符号相乘负负得正”两大坑——把各自组内标准化的优势先对 0 截断再相乘，几乎是两行代码的改动，却在本文 20/20 项跨架构实验里都稳稳奏效（表 11）。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.06439 | SHA-256: 96e680d1451a78405c362833b06dce0e12687e43cc05d5f6e5dce15537ca0dac | Scope: Abstract, Sections 1-6, and Appendices A-L read in full (755,374 bytes; 2,931 text lines; Tables 1-14 read directly; Figures 1 and 3 visually inspected and reproduced) */}
