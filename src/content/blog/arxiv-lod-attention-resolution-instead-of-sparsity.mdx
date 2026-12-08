@@ -1,0 +1,202 @@
+---
+title:
+  en: "Level of Detail Attention: Blurring Distant Context Instead of Deleting It"
+  zh: "长文注意力新解法：降清而非剪枝"
+description:
+  en: "Sparse attention speeds up long-context LLMs by dropping distant key-value tokens—which amplifies routing mistakes and shrinks the softmax denominator. Level of Detail (LoD) Attention replaces binary pruning with graphics-style multi-resolution mipmaps: every remote KV entry stays in the softmax, either exactly inside opened semantic regions/pages or inside a count-weighted coarse summary. Without changing pretrained weights, LoD reaches O(N^1.5) prefill and O(N^0.5) decode attention work, cuts 128K KV cache by 51–57% via page-mean-relative INT4, speeds up Qwen3.8-27B attention by 4–13× at 128K, and transfers to video generation—while exposing clear trade-offs on multi-key retrieval and high-head-count models."
+  zh: "稀疏注意力靠“删掉远端键值”来给长上下文提速，但一旦筛错就会彻底丢失信息，还会拉歪 softmax 分母。层次细节注意力（LoD Attention）借用 3D 渲染的多级细节思路，把非黑即白的剪枝改成按需分配分辨率：重要语义区域与页面按原精度展开，其余远端区域保留带计数修正的粗略摘要，确保每个键值在单次 softmax 里不重不漏地出现一次。无需微调权重即可把语言模型注意力算力降至 O(N^1.5) 预填充与 O(N^0.5) 解码，借页均值残差 INT4 在 128K 省下 51–57% 显存，将 Qwen3.8-27B 注意力提速 4–13 倍，并迁移到视频生成；但也在多键大海捞针与多头模型上暴露出明确边界。"
+date: 2026-12-08T14:10:00+08:00
+paperDate: 2026-11-04
+tags: ["arxiv", "ai", "cs.LG", "attention", "long-context", "kv-cache"]
+image: "/arxiv-visuals/arxiv-lod-attention-resolution-instead-of-sparsity.png"
+---
+
+:::en
+**Paper**: [2612.06330](https://arxiv.org/abs/2612.06330) — *Level of Detail Attention: Allocating Resolution Instead of Sparsity*
+**Authors**: Daniel Goldstein, Eugene Cheah (Featherless AI, EleutherAI), Masahiro Shimose (OpenMOSE)
+**Categories**: cs.LG, cs.AI, cs.CL
+**Reading scope**: Original arXiv HTML (`https://arxiv.org/html/2612.06330`, 356,290 bytes; Abstract, Sections 1–9, and Appendices A–C read in full without excerpting). Figures 2, 3, 4, and 5 were rendered from the companion PDF and visually inspected (Figures 2 and 3 reproduced below); all ten tables (Tables 1–10) were verified directly against the source HTML and PDF.
+
+## The Problem
+
+When a Transformer reads a 128K-token prompt, dense softmax attention checks every query against every single past key-value (KV) entry. The standard shortcut is **sparse attention** (token pruning or top-`k` block retrieval): guess which past tokens matter, attend *only* to those, and throw the rest away (Section 1).
+
+Binary pruning breaks pretrained models in two subtle ways at inference time:
+
+1. **Routing errors become cliff-edge failures**: If the selector misses a relevant key, that token gets zero attention weight—contributing nothing at all.
+2. **Softmax renormalization distortion**: Even when the selector guesses mostly right, deleting 90% of past tokens shrinks the softmax denominator, inflating the weights on whichever tokens survived. Pretrained weights never saw that artificially starved denominator during training.
+
+In 3D computer graphics, engines solved the analogous problem decades ago without deleting distant mountains: **Level of Detail (LoD)**. Faraway objects stay in the scene at coarse polygon resolution; objects near the camera or in focus render at full mesh detail. Can we apply the exact same principle to pretrained attention—allocating *resolution* instead of *sparsity*, with zero retraining?
+
+## The Explanation
+
+Goldstein, Shimose, and Cheah propose **Level of Detail (LoD) Attention**, a training-free retrofit that replaces global dense attention while leaving every pretrained weight, projection, RoPE transform, and output gate untouched (Sections 1–3).
+
+### The Core Invariant: Every KV Entry Appears Exactly Once
+
+LoD separates context into an always-exact **local window** (plus a protected first-token sink) and a remote history partitioned into **disjoint semantic regions** (Section 2.1). Each region `r` stores its token count `n_r`, key sum, and value sum, giving a mean key and mean value.
+
+Crucially, when a region stays **"closed"** (unopened), it contributes a single summary entry to softmax whose logit equals the query's similarity to the mean key **plus `log(n_r)`** (Equation 2). That `log(n_r)` population correction is vital: without it, a summary standing in for 50 tokens would compete in softmax as if it were just 1 token. Because `s(q, mean_key) = mean_logit`, Jensen's inequality guarantees that this population-corrected summary is a **conservative lower bound** on the region's true exponential attention mass (Equation 8, Section 2.3)—so keeping closed summaries always keeps the softmax denominator closer to dense attention than deleting those regions.
+
+When a query selects its top `K = 8` highest-estimated-mass regions to **"open"**, LoD offers two clean tiers (Section 2.2, Figure 2):
+
+- **Two-tier LoD**: Every opened region switches off its summary and exposes *all* of its original KV entries (up to a per-region refinement cap of `B = 1,024` entries; regions above the cap stay count-corrected summaries). Every unopened region stays as one count-corrected summary.
+- **Recursive three-tier LoD (for decode)**: Each semantic region owns disjoint fixed-capacity **pages** of up to `P = 16` KV entries. After routing to the top 8 regions, LoD scores the pages inside each routed region and opens only the **top 2 pages** exactly—then subtracts those opened pages' counts and key/value sums from the region total to form a **single disjoint residual summary** for the rest of that region (Equations 4–7).
+
+In both modes, **every original KV entry is represented exactly once** in one unified softmax (merged across local, coarse, and exact-page branches via log-sum-exp)—zero double counting, and opening the full hierarchy recovers dense attention identically.
+
+![Figure 2 from arXiv 2612.06330 illustrating flat two-tier versus recursive three-tier LoD layouts across routed regions, pages, and residual summaries](/arxiv-visuals/arxiv-lod-attention-resolution-instead-of-sparsity/fig2-two-vs-three-tier.png)
+
+*Figure 2 (reproduced from [Goldstein et al., 2026](https://arxiv.org/abs/2612.06330)): In flat two-tier LoD (left), opening region A exposes all of its KV entries while closed region B contributes one summary. In recursive three-tier LoD (right), routing drills into the top pages of region A (exact entries) while the unopened pages of A collapse into one disjoint residual summary alongside B's summary.*
+
+### Online Semantic Regions, Square-Root Scaling, and INT4 Residual Pages
+
+How does LoD achieve **`O(N^1.5)` prefill** and **`O(N^0.5)` per-step decode** work without offline clustering (Sections 2.4 & 3)?
+
+1. **Growable online regions**: As tokens age out of the local window (updated every `16,384` tokens during prefill and every `256` tokens during decode, keeping up to `512` recent exact tokens during decode), the farthest keys from existing centroids seed new regions along a square-root schedule (`M(N) = 16 * sqrt(N)`, minimum `256` regions), while remaining tokens join their closest region. Because the number of regions grows as `sqrt(N)` and exact refinement per query is bounded (`K = 8` regions), per-query attention work scales as **`O(sqrt(N))`** and full causal prefill as **`O(N^1.5)`**.
+2. **Architecture-aware clustering geometry (Section 3.2)**: For models without explicit key normalization, LoD assigns keys by directional cosine similarity so raw token norms don't distort clusters, and normalizes query direction in the router (`Equation 11`). For models with explicit QK normalization, LoD tracks centroid coherence (`Equation 10`) to weight cluster assignment.
+3. **Page-mean-relative INT4 KV storage (Section 3.3)**: Because keys inside a semantic page were clustered for proximity to the same centroid, subtracting the page mean leaves tiny residuals that quantize cleanly into signed 4-bit integers (`[-7, 7]`, 4-channel groups). Best of all, three-tier decode only dequantizes the tiny exact frontier (`K = 8` regions × `2` pages × `16` entries = at most `256` entries per head!), never the full history—cutting allocated KV-cache memory at 128K by **57.3%** on Qwen3.8-27B (`8.000 → 3.413 GiB`) and **51.0%** on K2-Horizon-32B (`32.000 → 15.680 GiB`; Table 4).
+
+### Benchmarks: Language Models and Video Generation
+
+Evaluated on **vLLM 0.27.1** on AMD MI325X GPUs using **Qwen3.8-27B-FP8** and **K2-Horizon-32B-FP8** (Section 4, Tables 1–3, Figure 3):
+
+- **ProLong 64K perplexity (Table 1)**: Virtually identical to dense attention across all three LoD modes—within **+0.255%** on Qwen3.8 (`1.557 → 1.561`) and **+0.112%** on K2-Horizon (`1.642 → 1.644` even in Three-tier INT4!).
+- **LongBench v2 (503 examples, up to 128K; Table 2)**: Matches or slightly edges full attention—Qwen3.8 scores **52.09%** (Full / 2-tier) and **52.68%** (3-tier BF16 & INT4); K2-Horizon scores **41.75%** (Full), **43.94%** (2-tier), **43.74%** (3-tier BF16), and **41.55%** (3-tier INT4).
+- **RULER 64K aggregate (Table 3)**: Two-tier LoD retains **94.39** vs. **96.17** Full on Qwen3.8 (`93.57` 3-tier BF16 / `93.42` 3-tier INT4) and **92.04** vs. **93.06** Full on K2-Horizon (`89.60` / `89.03`).
+- **Speedups at 128K (Section 4.4, Figure 3, Appendix A.2)**: On Qwen3.8-27B, attention-only prefill and decode speedups reach **4× to over 13×** at 128K (over **6×** in both prefill and decode at batch size 8), and carry over cleanly when paired with 7-token speculative decoding (`DFlash2`; Figure 7).
+
+![Figure 3 from arXiv 2612.06330 showing Qwen3.8-27B attention-only prefill and decode latency across 8K to 128K contexts under TP1/B1, TP1/B8, and TP4/B8](/arxiv-visuals/arxiv-lod-attention-resolution-instead-of-sparsity/fig3-qwen-timings.png)
+
+*Figure 3 (reproduced from [Goldstein et al., 2026](https://arxiv.org/abs/2612.06330)): Qwen3.8-27B attention-only prefill (log scale, top) and decode latency (bottom) from 8K to 128K context across three batch/TP settings. Dense attention curves climb steeply while all three LoD variants stay nearly flat during decode.*
+
+- **Cross-modal transfer to Video Generation (Section 5 & Appendix B–C)**: On **MiniMax-H3** (1280×768 video + audio on RTX PRO 6000 Blackwell), LoD replaces semantic clustering with 64-token `4×4×4` spatiotemporal video pages and 64-token audio pages, keeps a `3×3×3` local neighborhood exact, and upgrades routing to include a **norm-restoration key-cancellation correction** plus **value variance** (Equation 17). Stretching clip duration from 7.29s (175 frames) to 15.79s (379 frames) grows dense denoising latency by 4.13× (`12.71 → 52.46 s/step`), whereas LoD (`c = 16`) grows 2.47× (`4.29 → 10.59 s/step`), pushing speedup from **2.97× to 4.95×**—closely tracking **Sol Attention** (`2.98× → 4.90×`) on both speed and VBench / DINO / CLIP metrics (Tables 7–10).
+
+## Core Concepts
+
+- **Active Resolution Frontier (Section 2.2)**: A disjoint partition of all KV entries into exact local entries, exact opened regions/pages, and count-corrected coarse summaries (including residual summaries of partially opened regions) normalized together inside a single softmax.
+- **Population-Corrected Coarse Estimator (`log n` bias, Section 2.1 & 2.3)**: Scoring a closed region of `n` keys via `s(q, mean_key) + log(n)` yields a Jensen lower bound on true regional attention mass, preventing denominator collapse without double counting.
+- **Page-Mean-Relative INT4 Quantization (Section 3.3)**: Compressing KV entries as signed 4-bit residuals around their semantic page mean, leveraging cluster coherence for low key error while restricting dequantization to the `O(K * P)` opened frontier during decode.
+- **Value-Variance & Cancellation-Aware Video Routing (Section 5 & Appendix B)**: Adding norm-restoration (`r_k`) and channelwise value variance (`Var(V_p)`) to coarse mass routing so heterogeneous spatiotemporal tiles get exact refinement before uniform ones.
+
+## The Insight
+
+Sparse attention treats distant memory as a binary **keep-or-delete** decision, which forces pretrained softmax layers to operate far outside the denominator distribution they were trained on. LoD reframes efficient attention as **multi-resolution compression inside one unified softmax**.
+
+Two engineering synergies fall out naturally from that framing. First, grouping remote KVs into semantic pages serves *both* hierarchical routing **and** INT4 residual quantization—you only pay to dequantize the handful of pages actually opened on each decode step. Second, the same disjoint-frontier invariant works whether regions are built by *semantic similarity* (LLMs) or *spatiotemporal locality* (video diffusion), making LoD a general attention primitive rather than a one-off LLM cache hack.
+
+## A Critical Reading
+
+The authors are refreshingly candid in Sections 4.4, 5, and 7—and inspecting the full appendix tables reveals five practical caveats worth noting before adopting LoD in production:
+
+1. **Sharp regressions on needle-in-a-haystack multi-key retrieval and QA (Appendix A.1, Table 3)**: While ProLong perplexity and LongBench v2 averages look rock-solid, RULER's per-task breakdown shows where three-tier coarse summarization hurts. On **K2-Horizon-32B**, `NIAH multikey 2` drops from **99.00 → 80.60** (3-tier BF16) / **78.60** (INT4), and `NIAH multikey 3` drops from **100.00 → 79.80 / 80.80** (~20-point drops!). On **Qwen3.8-27B**, `NIAH multikey 3` falls from **100.00 → 88.80 / 86.80**, and both models lose 4–7 points on HotpotQA and SQuAD QA. When exact rare keys sit inside dense distractors, opening only 2 pages per routed region can miss them.
+2. **Attention-only speedups shrink sharply end-to-end—and depend heavily on head geometry (Section 4.4, Figures 4–5)**: That headline `4×–13×` speedup on Qwen3.8 is *attention-only*. In **end-to-end** timings (Figure 4), Qwen3.8 TP1/B8 decode at 128K drops from roughly **74 ms → 36–38 ms/step** (~2× end-to-end), and at 8K–16K TP1/B1 end-to-end decode is basically unchanged (~29 ms). On **K2-Horizon-32B** (Figure 5), which has **64 query heads** (smaller head dim) versus Qwen3.8's **24 query heads**, per-head routing overhead cancels almost all prefill gains even at 64K–128K!
+3. **INT4 KV-cache overhead actually *increases* memory at short contexts (Appendix A.4, Tables 4–5)**: Storing quantized page summaries, scales, centroid sums, local arenas, and page indices consumes **48.2%** of K2-Horizon's 128K LoD payload (Table 5). Consequently, at 8K context on K2-Horizon, Three-tier INT4 uses **10.3% more VRAM** than Full BF16 (`2.207` vs. `2.000 GiB`), only breaking even past ~16K and peaking at `51.0%–57.3%` savings at 128K (well short of a raw 4-bit `75%` ceiling).
+4. **Video LoD is still asymptotically quadratic and lightly tested (Sections 1, 5, 7 & Appendix C)**: With fixed 64-token pages, keeping one summary per closed page still costs `O(N^2 / 64)` overall; only the optional exact promotions are capped at `O(N^1.5)`. Moreover, video evaluation covers just **4 prompts, 1 seed, and 2 budgets**, where LoD essentially ties **Sol Attention** on speed (`2.97×–4.95×` vs. `2.98×–4.90×`) and trades wins across prompts on DINO/CLIP/VBench.
+5. **No head-to-head LLM comparison against competing sparse/hybrid baselines**: While Section 6 discusses Quest, InfLLM, ClusterKV, RetroInfer, and Double-P conceptually, Section 4 benchmarks LLM LoD *only* against Full dense attention—not against existing sparse or centroid-compensated baselines on the same MI325X / vLLM stack.
+
+## What You Can Use
+
+- **Stop deleting unselected blocks in custom sparse-attention kernels**: Even if you already have a top-`k` block or cluster selector, replacing dropped blocks with a single `mean_key + log(n)` summary per closed cluster preserves softmax denominator calibration and makes training-free retrofits far safer on pretrained weights.
+- **Pair semantic KV clustering with mean-relative INT4 quantization for 64K–128K+ serving**: Storing 4-bit residuals relative to semantic page means—and dequantizing only the tiny opened frontier on decode—cuts 128K KV VRAM by more than half with under `+0.26%` perplexity drift. Just disable it for short contexts (`<= 16K`), where index and summary metadata wipe out the savings.
+- **Check head count and GQA geometry before deploying per-head routing**: LoD shines on long contexts (`>= 32K–64K`), large batch sizes, and moderate query-head counts (like Qwen3.8's 24 heads). On architectures with many small heads (like K2-Horizon's 64 heads) or workloads requiring pinpoint multi-key exact extraction, profile end-to-end latency and two-tier vs. three-tier recall carefully before turning on aggressive page pruning.
+:::
+
+:::zh
+**论文**：[2612.06330](https://arxiv.org/abs/2612.06330) — *Level of Detail Attention: Allocating Resolution Instead of Sparsity*
+**作者**：Daniel Goldstein、Eugene Cheah（Featherless AI、EleutherAI）、Masahiro Shimose（OpenMOSE）
+**分类**：cs.LG、cs.AI、cs.CL
+**阅读范围**：已通读原始 arXiv HTML 全文（`https://arxiv.org/html/2612.06330`，356,290 字节；摘要、第 1–9 节与附录 A–C 完整阅读，未节选）。图 2、3、4、5 自配套 PDF 渲染并经视觉检视（图 2、3 附于下文）；表 1–10 均直接核对自源码与 PDF。
+
+## 问题
+
+大模型读进 128K 上下文时，标准稠密注意力要拿每个查询去扫过去全部键值（KV）条目，算力与显存随长度飙升。
+行业最常见的解法是**稀疏注意力**（剪枝或 top-`k` 块检索）：先猜哪些历史 token 重要，只算它们，把其余统统扔掉（第 1 节）。
+
+可这种“非留即删”的二元剪枝，一旦免训练直接套到预训练权重上，会冒出两个硬伤：
+
+1. **筛错即悬崖**：路由估错一步，真正关键的键值权重直接归零，连一点残余信息都留不下。
+2. **softmax 分母失真**：就算大体猜对了，删掉九成历史 token 也会把 softmax 分母压扁，人为抬高幸存 token 的权重——而预训练权重在训练期从未见过这种“分母缩水”的分布。
+
+其实 3D 游戏引擎几十年前就用**层次细节（Level of Detail, LoD）**漂亮地解决了类似难题：远处的山峰不会直接从画面里删掉，而是换成低模粗略渲染，镜头拉近或注视到的物体才切回精细网格。
+能不能把这套思路搬进预训练注意力里——**按需分配分辨率，而不是粗暴删减**，且一个权重参数都不改？
+
+## 翻译
+
+Goldstein、Shimose 与 Cheah 提出的 **LoD Attention**，就是这样一套零微调、可直接替换全局稠密注意力的多分辨率框架（第 1–3 节）。
+
+### 核心不变量：每个键值在单次 softmax 里出现且仅出现一次
+
+LoD 先把上下文分成始终精确计算的**局部窗口**（外加受保护的首 token 汇聚点），再把更早的远端历史划分为互不相交的**语义区域**（第 2.1 节）。
+每个区域 `r` 存下成员计数 `n_r`、键向量和与值向量和，从而得到区域均值键与均值值。
+
+关键就在“关闭区域”的打分公式（式 2）：一个未展开的区域在 softmax 里只占 1 条摘要席位，但它的 logit 等于查询与均值键的相似度**加上 `log(n_r)`**。
+这个 `log(n_r)` 计数修正不可或缺——没了它，代表 50 个 token 的摘要就会按 1 个 token 的分量参与竞争。
+基于琴生不等式（式 8，第 2.3 节），这种仅带计数修正的摘要在语言模型里天然是真实区域注意力质量的下界，因此保留关闭摘要总比直接删除更能逼近稠密注意力的真实分母。
+
+当查询按粗略质量挑出前 `K = 8` 个最重要的区域“打开”时，LoD 提供两种层级（第 2.2 节、图 2）：
+
+- **两级 LoD（Two-tier）**：被选中的区域关掉摘要、展开全部原始 KV（单区域上限 `B = 1,024` 条，超上限则保持计数摘要）；未选中区域各自贡献 1 条计数修正摘要。
+- **递归三级 LoD（Three-tier，面向解码）**：每个语义区域内部再按每页最多 `P = 16` 条拆成互斥页面。路由到前 8 个区域后，再在各区域内挑出得分最高的 **2 页**做精确注意力，然后把这两页的计数和键值和从区域总和里减掉，让该区域其余未打开页面合并成 **1 条互斥残差摘要**（式 4–7）。
+
+无论两级还是三级，局部精确项、打开页精确项与关闭/残差摘要全部通过 log-sum-exp 汇入**同一套 softmax**——既不漏记也不重复记，如果把整棵层级全部打开，数学上精确还原标准稠密注意力。
+
+![arXiv 2612.06330 图 2：两级扁平 LoD 与递归三级 LoD 布局对比——展示路由区域、内部页面与互斥残差摘要](/arxiv-visuals/arxiv-lod-attention-resolution-instead-of-sparsity/fig2-two-vs-three-tier.png)
+
+*图 2（引自 [Goldstein et al., 2026](https://arxiv.org/abs/2612.06330)）：左（两级）中，被路由打开的区域 A 全部按原始 KV 精确计算，关闭区域 B 仅出 1 条摘要；右（递归三级）中，区域 A 内部仅打开最高分页做精确计算，A 其余页面合并为 1 条互斥残差摘要，与 B 摘要一起参与全局归一化。*
+
+### 在线语义分区、根号级复杂度与页均值残差 INT4
+
+不用离线聚类，LoD 怎么把语言模型注意力压到 **`O(N^1.5)` 预填充**和 **`O(N^0.5)` 单步解码**（第 2.4、3 节）？
+
+1. **按根号节奏在线生长的语义区域**：当较早的 token 滑出局部窗口（预填充每 `16,384` token 更新一次，解码保留最近 `512` 条精确 KV、每 `256` token 更新一次），距现有质心最远的键负责开辟新区域，区域总数按 `16 * sqrt(N)` 增长（下限 256），其余键值归入最相近区域。由于区域数只按 `sqrt(N)` 增长且每步打开区域固定为 8 个，单步解码复杂度降至 **`O(sqrt(N))`**，全序列预填充降至 **`O(N^1.5)`**。
+2. **顺应模型归一化结构的聚类几何（第 3.2 节）**：对没有显式键归一化的架构，按方向余弦相似度聚类并在路由时归一化查询模长（式 11），避免长向量带偏聚类；对自带 QK 归一化的架构，则追踪质心方向一致度（式 10）加权分配。
+3. **页均值残差 INT4 缓存（第 3.3 节）**：因为同一语义页里的键向量本来就聚在同一个质心附近，减去页均值后的残差极窄，极易压成有符号 4-bit 整数（`[-7, 7]`，4 通道分组）。更妙的是，三级解码每步只需反量化打开的那一小块前沿（每头至多 `8 区域 × 2 页 × 16 条 = 256` 条），完全无需全量解压——在 128K 上下文把 Qwen3.8-27B 的 KV 分配显存砍掉 **57.3%**（`8.000 → 3.413 GiB`），把 K2-Horizon-32B 砍掉 **51.0%**（`32.000 → 15.680 GiB`；表 4）。
+
+### 语言与视频双模态实测成绩
+
+在 AMD MI325X GPU + **vLLM 0.27.1** 上评测 **Qwen3.8-27B-FP8** 与 **K2-Horizon-32B-FP8**（第 4 节、表 1–3、图 3）：
+
+- **ProLong 64K 困惑度（表 1）**：三种 LoD 模式几乎无损——Qwen3.8 相对全注意力仅增 **+0.216% 到 +0.255%**（`1.557 → 1.561`），K2-Horizon 仅增 **+0.092% 到 +0.112%**（`1.642 → 1.644`，含三级 INT4）。
+- **LongBench v2（503 题，最长 128K；表 2）**：全面持平甚至略超全注意力——Qwen3.8 全注意力与两级均为 **52.09%**，三级 BF16/INT4 达 **52.68%**；K2-Horizon 全注意力 **41.75%**，两级 **43.94%**，三级 BF16 **43.74%**，三级 INT4 **41.55%**。
+- **RULER 64K 总均分（表 3）**：两级 LoD 在 Qwen3.8 拿到 **94.39**（全注意力 `96.17`；三级 BF16 `93.57`、INT4 `93.42`），在 K2-Horizon 拿到 **92.04**（全注意力 `93.06`；三级 `89.60` / `89.03`）。
+- **128K 注意力提速（第 4.4 节、图 3、附录 A.2）**：Qwen3.8-27B 在 128K 下的注意力算子预填充与解码提速达 **4× 至 13× 以上**（批大小 8 时双双超 **6×**），且与 7-token 投机解码（`DFlash2`）叠加依然保持相近加速幅度（图 7）。
+
+![arXiv 2612.06330 图 3：Qwen3.8-27B 在 8K 至 128K 长度下三种并行与批大小配置的注意力预填充及解码耗时对比](/arxiv-visuals/arxiv-lod-attention-resolution-instead-of-sparsity/fig3-qwen-timings.png)
+
+*图 3（引自 [Goldstein et al., 2026](https://arxiv.org/abs/2612.06330)）：Qwen3.8-27B 从 8K 到 128K 的注意力预填充（上，对数轴）与单步解码耗时（下）。全注意力耗时陡峭飙升，而三种 LoD 模式在解码阶段几乎保持平缓。*
+
+- **迁移到视频生成（第 5 节、附录 B–C）**：在 **MiniMax-H3**（1280×768 音视频生成，RTX PRO 6000 Blackwell）上，LoD 把语义聚类换成 `4×4×4` 时空视频页与 64-token 音频页，固定保留 `3×3×3` 局部邻域精确计算，并在路由打分里加入**范数恢复（防均值抵消）**与**值向量方差**（式 17）。片长从 7.29 秒（175 帧）拉到 15.79 秒（379 帧）时，稠密去噪耗时涨了 4.13 倍（`12.71 → 52.46 秒/步`），LoD（`c = 16`）仅涨 2.47 倍（`4.29 → 10.59 秒/步`），提速比从 **2.97× 扩大到 4.95×**，在速度与 VBench / DINO / CLIP 指标上与同期 **Sol Attention**（`2.98× → 4.90×`）基本打平（表 7–10）。
+
+## 核心概念
+
+- **活跃分辨率前沿（第 2.2 节）**：把全部历史键值互斥地拆成“局部精确项 + 打开区域/页面精确项 + 关闭/残差计数摘要”，不重不漏地送入单次 softmax 归一化。
+- **计数修正粗估（`log n` 偏置，第 2.1、2.3 节）**：用 `s(q, 均值键) + log(n)` 为包含 `n` 个键的关闭区域打分，构成真实区域注意力质量的琴生下界，防止剪枝导致的分母塌缩。
+- **页均值残差 INT4 量化（第 3.3 节）**：先按语义聚类分页，再把每个键值减去页均值压成 4-bit 残差，且解码时只反量化打开的极小前沿（`O(K * P)`），兼顾省显存与低解压带宽。
+- **值方差与抵消修正视频路由（第 5 节、附录 B）**：在视频时空页路由中补充键向量抵消恢复因子与值方差，让内容变化剧烈的时空块优先升格为全精度。
+
+## 洞见
+
+稀疏注意力把远端记忆当成非此即彼的**保留或删除**题，结果硬生生把预训练 softmax 推离了它熟悉的分母分布。
+LoD 把长上下文加速重新定义为**同一套 softmax 内部的多分辨率压缩**。
+
+这一视角顺手打通了两重工程红利：其一，语义分页同时服务于“分级路由”和“残差 INT4 量化”，让你在解码时只反量化极少数被打开的页面；其二，只要守住“每个键值互斥覆盖一次”的前沿不变量，底层分区方式可以自由替换——语言用在线语义聚类，视频用时空块——证明 LoD 是跨模态的通用注意力原语，而不只是语言模型的缓存技巧。
+
+## 博导审稿
+
+作者在第 4.4、5、7 节的态度非常坦诚，把附录里的细项图表一并摊开看，能挑出五条落地前必须算清的账：
+
+1. **多键大海捞针与长文问答在三级模式下掉点明显（附录 A.1 表 3）**：尽管 ProLong 困惑度和 LongBench v2 总分漂亮，RULER 分项暴露了粗摘要的软肋。在 **K2-Horizon-32B** 上，`NIAH multikey 2` 从 **99.00 跌到 80.60（三级 BF16）/ 78.60（INT4）**，`NIAH multikey 3` 从 **100.00 跌到 79.80 / 80.80**（暴跌约 20 分！）；**Qwen3.8-27B** 的 `NIAH multikey 3` 也从 **100.00 降到 88.80 / 86.80**，两款模型在 HotpotQA 和 SQuAD QA 均掉 4–7 分。当精确稀疏键值藏在密集干扰项里时，每区只开 2 页很容易漏针。
+2. **端到端提速远小于纯注意力数字，且极度吃注意力头配置（第 4.4 节、图 4–5）**：首页醒目的 `4×–13×` 是扣除其余层后的*纯注意力*提速。翻到附录图 4 的**端到端**曲线，Qwen3.8 在 128K TP1/B8 下的解码耗时从约 **74 ms 降到 36–38 ms/步**（端到端约 2×），而在 8K–16K TP1/B1 下端到端几乎无提速（约 29 ms）。到了 **K2-Horizon-32B**（图 5），因为它有 **64 个查询头**（Qwen3.8 仅 24 个），每头独立路由的固定开销几乎把 64K–128K 的预填充收益吃光了！
+3. **短上下文下 INT4 缓存反而更占显存（附录 A.4 表 4–5）**：量化页摘要、缩放因子、质心和、局部区与页索引等元数据占掉了 K2-Horizon 128K 总缓存载荷的 **48.2%**（表 5）。因此 8K 上下文时，三级 INT4 在 K2-Horizon 上比全精度 BF16 **反增 10.3% 显存**（`2.207` 对 `2.000 GiB`），直到 16K 以上才回本，128K 省下 `51.0%–57.3%`（距离纯 4-bit 理论上限 `75%` 还有不小差距）。
+4. **视频版仍是渐近二次复杂度，且评测规模极小（第 1、5、7 节、附录 C）**：固定 64-token 分页下，每个关闭页留 1 条摘要仍带来 `O(N^2 / 64)` 的全局下界，只有可选精确升格被限在 `O(N^1.5)`；而且视频实验只跑了 **4 条提示词、1 个随机种子、2 档预算**，实测速度和画质整体与 **Sol Attention** 互有胜负。
+5. **语言模型实验缺少与其他稀疏/质心补偿基线的同台对比**：第 6 节在相关工作里讨论了 Quest、InfLLM、ClusterKV、RetroInfer 与 Double-P，但第 4 节的 LLM 实测只对比了全稠密注意力，尚未在同一套 MI325X / vLLM 环境里同台赛马。
+
+## 启发
+
+- **在自研稀疏注意力算子里，把“丢弃块”改成“留一条 `mean_key + log(n)` 摘要”**：即便你手里已经有一套现成的块级稀疏路由器，把未选中的块压成带计数偏置的摘要塞回 softmax，就能立刻稳住分母分布，大幅降低免训练接入预训练模型时的崩坏风险。
+- **64K–128K 以上超长服务，可以把语义分页与页均值 INT4 捆绑落地**：按语义聚类后存 4-bit 残差、解码只反量化极小打开前沿，能在困惑度波动不到 `+0.26%` 的前提下省掉一半以上显存；但记得在短上下文（`<= 16K`）自动回退标准缓存，避免元数据反客为主。
+- **上线前先看查询头数量与业务容错类型**：LoD 最吃香的是超长上下文（`>= 32K–64K`）、高并发批处理、查询头数适中（如 24 头）的部署；如果模型头数很多（如 64 头），或者业务强依赖精确多键检索（如长合同精确条款比对），上线前务必实测端到端延迟并优先评估两级而非激进的三级分页。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.06330 | SHA-256: a89832869c11159a0abe90bbfaa4294d0b3ce73cd4892065d1c83efbff296380 | Scope: Abstract, Sections 1-9, and Appendices A-C read in full (356,290 bytes; 1,483 text lines; Tables 1-10 verified directly; Figures 2-5 rendered from companion PDF and visually inspected, Figures 2 and 3 reproduced) */}
