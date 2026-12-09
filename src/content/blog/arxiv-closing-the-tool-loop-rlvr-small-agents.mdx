@@ -1,0 +1,306 @@
+---
+title:
+  en: "When the Loop Closes: Why Single-Turn RLVR Fails Small Tool-Use Agents—and How Multi-Turn Rollouts Fix Them"
+  zh: "训练闭上环，小模型才学会用工具"
+description:
+  en: "Single-turn reinforcement learning with verifiable rewards (RLVR) is the default post-training recipe for small tool-use agents after supervised fine-tuning. Testing seven RLVR objective formulations on a Qwen-3.5 financial tool-use benchmark (FinAgent-Eval-100), Kumar reports a controlled null result on 4B (every variant falls within SFT seed noise, 50.0%–54.3% vs. 53.7%) and traces it to on-policy degeneracy, early reward-variance collapse, and single-turn rollouts that never expose multi-turn failure loops. Closing the loop—executing real multi-turn tool calls during rollout—repairs a collapsing 2B SFT agent from 4.3% to 58.7% completion (grounded finals 3.7% to 56.0%, p = 4.5e-129), matching a 4B SFT sibling at half the parameters, with 48 of 52 points landing by step 25; two infrastructure masquerades also moved scores 10–14 points before trace forensics caught them."
+  zh: "先用专家轨迹做监督微调（SFT），再用单轮可验证奖励强化学习（RLVR）做后训练，是眼下训练小尺寸工具调用智能体的默认配方。Kumar 在金融工具基准 FinAgent-Eval-100 上对 Qwen-3.5 系列展开严格对照，发现 7 种单轮 RLVR 目标在 4B 模型上全部归零（50.0%–54.3%，未超 53.7% 的 SFT 种子波动）：问题不在探索不足，而在单轮采样根本看不到“反复重载技能、耗尽轮次”这类跨轮故障。一旦在训练采样中真正执行多轮工具闭环，原本近乎瘫痪的 2B SFT 模型从 4.3% 跃升至 58.7%（数值可溯源回答从 3.7% 升至 56.0%），以一半参数追平 4B SFT，且 52 分涨幅里有 48 分在前 25 步就已落袋；同时作者还记录了两起曾伪装成 10–14 分算法差异的基础设施事故。"
+date: 2026-12-10T02:06:00+08:00
+paperDate: 2026-12-07
+tags: ["arxiv", "ai", "cs.LG", "cs.CL", "agents", "reinforcement-learning"]
+image: "/arxiv-visuals/arxiv-closing-the-tool-loop-rlvr-small-agents.png"
+---
+
+:::en
+**Paper**: [2612.11854](https://arxiv.org/abs/2612.11854) — *When the Loop Closes: Diagnosing and Repairing RLVR for Small Tool-Use Agents*
+**Authors**: Ajitabh Kumar (IntelCast, Mumbai, India)
+**Categories**: cs.LG, cs.AI, cs.CL
+**Reading scope**: Full text of the original arXiv HTML (`https://arxiv.org/html/2612.11854`, 176,870 bytes, SHA-256 `2b70529ace6f2327833c06f42374a00a75bf9af7fe8f3ace43fea4d9cb82d8a6`; Abstract, Sections 1–7, Tables 1–5, and Appendices A–D read completely with LaTeXML annotations stripped). Figures 1 and 2 were rendered from the companion PDF, visually inspected, and reproduced below.
+
+## The Problem
+
+Picture a small 2-billion-parameter language model (`Qwen-3.5-2B`) trained to act as a local financial-analysis agent. You hand it a multi-step research task—say, pulling price histories, computing technical indicators, checking company fundamentals, and returning a grounded answer—using six local tool skills invoked via `<think>` reasoning blocks and XML calls like `<call:name>{json}</call>` (Section 2).
+
+First, you follow the standard playbook: supervised fine-tuning (SFT) with LoRA (`r = 32`) on **1,671** audited multi-teacher trajectories (median `~13.6K` tokens; Section 2). On held-out next-token prediction, the model looks great—**92.2%** token accuracy (`93.3%` for 4B, `93.6%` for 9B; Section 3).
+
+Then you drop that 2B agent into live multi-turn evaluation on **FinAgent-Eval-100** (`n = 100` stratified financial tasks; Table 1). It falls apart completely. It finishes only **4.3%** of trajectories (`4/3/6` across three seeds). On **86 to 90 out of 100 tasks**, it runs straight into the turn ceiling—and **70.9%** of all its skill invocations are **redundant reloads of skills that are already active** (Section 3). Even doubling SFT training (`1.0 → 1.44 → 2.0` epochs) does nothing: completion stays stuck at **4.3% / 4.0% / 3.0%** (`p = 1.0`), with **74%** redundant reloads and **89/100** turn-cap failures (Section 5, Appendix D).
+
+Wait: isn't that exactly what post-training with **Reinforcement Learning with Verifiable Rewards (RLVR)**—GRPO and its sequence-level, chunk-level, and multi-objective cousins—is supposed to fix? Borrowed from math-reasoning pipelines, **single-turn RLVR** (scoring one generated completion at a time against a verifiable reward stack) has become the default second stage for small tool-use agents (Section 1).
+
+Yet when Kumar puts **seven** single-turn RLVR formulations head-to-head under strict controls on the healthy `Qwen-3.5-4B` anchor (`53.7%` SFT completion), **not a single one beats SFT beyond seed noise**. Even more baffling, before trace-level forensics cleaned up the harness, **two silent infrastructure bugs** each swung scores by **10 to 14 percentage points**—masquerading as huge algorithmic or scaling effects. Why did seven popular RLVR algorithms all stall at zero, and what actually makes a small model learn to close a tool-use loop?
+
+## The Explanation
+
+The paper answers that question in three acts: first establishing where small-model agency actually breaks across scales (Section 3), then proving *mechanistically* why single-turn RLVR is blind to the real failure (Section 4), and finally running the causal repair—**closing the tool loop inside the RL rollout itself** (Section 5)—backed by a forensic protocol born from two real measurement disasters (Section 6).
+
+Think of single-turn RLVR like **coaching a point guard exclusively with single-frame free-throw drills** instead of live scrimmages. You can invent seven clever ways to weight each free throw (token-level, sequence-level, chunk-level, multi-objective) and even tell the player to shoot from wilder angles (higher rollout temperature). Yet if the player's real failure in games is dribbling endlessly in circles until the shot clock expires (`redundant-reload loops` hitting the turn cap), a one-frame drill never lets that failure happen—so the coach's whistle (`the reward function`) never gets to penalize it.
+
+```text
+  SINGLE-TURN RLVR (Open Loop)
+    Prompt --> Model emits 1 turn --> Verify format/schema --> Reward
+                                      (Never sees multi-turn reload loops!)
+                                      Result across 7 algorithms: 50.0%–54.3% vs 53.7% SFT (NULL)
+
+  MULTI-TURN RLVR (Closed Loop)
+    Prompt --> [Model calls tool -> Env executes -> Obs appended (<= 8 turns)] --> Same Reward
+                                      (Reward directly sees reload loops & turn caps!)
+                                      Result on collapsed 2B: 4.3% --> 58.7% (matches 4B SFT!)
+```
+
+### Act 1: Scale Buys Token Fit First, Agency Only at a Threshold (and Plateaus Fast)
+
+Before touching RL, Section 3 compares `Qwen-3.5-2B`, `4B`, and `9B` under the exact same SFT corpus and corrected harness (Table 1). Two patterns jump out:
+- **A sharp procedural floor at 2B:** `Qwen-3.5-2B` collapses at **4.3% ± 1.5%** TrueAnswer (loop closure—final assistant message contains no tool-call opening tag), burning **86–90/100** tasks on turn caps.
+- **Early plateau between 4B and 9B:** Under fully fixed services, `Qwen-3.5-4B` reaches **53.7% ± 6.5%** (`54/47/60` across `n = 3` seeds—note that **13-point within-cell spread**, large enough to fake many published "wins" if you only run one seed!) and `Qwen-3.5-9B` reaches **56.0%** (`n = 1`, pooled exact McNemar `+13/−12`, `p = 1.0`). Under the earlier pre-fix service regime, 4B (`39.3%`) and 9B (`39.0%`) were likewise indistinguishable (`p = 1.0`). Next-token accuracy climbed steadily (`92.2% → 93.3% → 93.6%`), yet doubling parameters from 4B to 9B bought virtually no extra tool-loop agency.
+
+### Act 2: Seven Single-Turn RLVR Formulations, One Controlled Null
+
+Keeping the `Qwen-3.5-4B` SFT anchor (`53.7%`), prompts (`2,205` contamination-cleared GRPO prompts disjoint from both SFT and the `100`-task eval), `100`-step budget, and six-term verifiable reward stack fixed (combining format structure, tool registry/schema validity, numeric sanity, a lightweight process heuristic, unclosed-call integrity, and redundant-reload hygiene; Section 2, Eq. 1), Section 4 sweeps **seven** single-turn RLVR objectives (Table 2, Appendix A Table 4):
+
+- **LUSPO** (length-unbiased sequence ratio): **54.3%** (`54/56/53`, `p = 0.89`)
+- **Token-level GRPO**: **53.3%** (`50/55/55`, `p = 1.00`)
+- **Ω-Pure** (prefix min-gated order statistic): **52.7%** (`53/53/52`, `p = 0.80`)
+- **GDPO** (decoupled multi-objective normalization): **51.7%** (`52/52/51`, `p = 0.52`)
+- **GEPO** (`n = 2`): **52.5%** (`p = 0.58`)
+- **Chunk-IS** (`n = 2`): **51.0%** (`p = 0.14`)
+- **GSPO** (`n = 2`, narrow clip `3e-4` / `4e-4`): **50.0%** (`p = 0.04` nominal below anchor, vanishes under `×7` Bonferroni correction)
+
+Every single formulation lands inside the anchor's own `47–60%` spread. Why? Training telemetry isolates **three compounding causes** (Section 4, Appendix B Figure 2):
+
+![Single-turn RLVR training telemetry showing reward variance collapse, shrinking gradient-alive windows, and entropy injection](/arxiv-visuals/arxiv-closing-the-tool-loop-rlvr-small-agents/fig2-single-turn-saturation-telemetry.png)
+*Figure 2 from the paper (Appendix B): Across all seven single-turn formulations, (a) the fraction of rollout groups with zero reward variance climbs to 0.85–1.0 by step ~60, (b) gradient-alive windows collapse accordingly, and (c) boosting temperature to 0.9 and batch size to 16 sustains 35% higher entropy for 3× as many steps—yet still leaves evaluation flat at 53.0%.*
+
+1. **On-policy ratio degeneracy:** At `μ = 1` (one gradient step per rollout batch, fully on-policy), every importance-sampling ratio equals `1` identically. Clipping never fires, so token-level GRPO, GSPO, Chunk-IS, and LUSPO mathematically collapse to constant rescalings of the same gradient.
+2. **Early reward-variance collapse:** By roughly **step 60**, **85% to 100%** of rollout groups (`G = 4`) earn identical rewards (`Figure 2a`). Group-normalized advantages drop to zero, gradients go silent, and the rest of the compute budget burns in silence—invisible on headline loss curves.
+3. **Failure-mode invisibility:** The failures that actually kill the agent at test time—calling redundant skills across turns until the budget runs out, or truncating calls under growing context—**cannot occur inside a single-turn rollout**. The integrity and hygiene reward channels have nothing real to see.
+
+Crucially, Kumar tests whether exploration is the bottleneck via a **variance-injection control** (Section 4, Figure 2c): cranking rollout temperature to `0.9` and effective batch size to `16` sustains **35% higher policy entropy over a 3× longer horizon** (300 steps), yet the resulting checkpoint evaluates at **53.0%** (`p ≈ 0.89`). Keeping gradients alive longer accomplishes nothing when the reward cannot see the failure. **The bottleneck is information, not exploration.**
+
+### Act 3: Closing the Loop Repairs the 2B Collapse Outright
+
+If single-turn RLVR failed only because the reward was blind to multi-turn trajectories, then **executing the actual tool loop during rollout** (up to `8` turns, running skills mid-generation and appending real tool observations) under the *exact same six-term reward stack* should fix the collapsing `Qwen-3.5-2B` agent.
+
+Section 5 runs that exact causal test (Table 3, Appendix C Table 5):
+- **Headline repair:** Multi-turn outcome GRPO lifts `Qwen-3.5-2B` from **4.3%** (`4/3/6`) to **58.7%** (`56/61/59`, `n = 3` seeds; pooled exact McNemar `+503/−14`, **`p = 4.5 × 10⁻¹²⁹`**; every individual seed pair separately significant at `p ≤ 2.3 × 10⁻¹³`). That statistically matches the twice-as-large `Qwen-3.5-4B` SFT anchor (**53.7%**) and single-turn GRPO (**53.3%**) at half the parameters.
+- **The exact pathology vanishes:** Redundant skill reloads plummet from **70.9%** of calls to **1–7%**, and turn-cap exhaustion drops from **86–90/100** trajectories down to **18–27/100**.
+- **Not fake loop closure:** Because TrueAnswer only checks whether the agent stopped calling tools, every run is also audited by a deterministic **numeric-grounding grader** checking whether every asserted number echoes or derives via simple arithmetic (within `1%` tolerance) from observed tool payloads (Section 2, Table 5). Grounded finals climb in lockstep from **3.7%** (`3/3/5`) to **56.0%** (`55/55/58`), meaning **90% to 98%** of the repaired agent's final answers are numerically traceable to real tool output (compared to `52.0%` for 4B SFT).
+
+### Three Counterintuitive Side Findings You Would Miss Without Checkpoints and Forensics
+
+1. **Nearly the entire repair lands by step 25—before saturation (Section 5, Figure 1).** Evaluating intermediate checkpoints shows TrueAnswer rocketing from **4.0% to 52.0% by step 25** (`p &lt; 10⁻¹⁵`)—**48 of the 52 gained points** occur inside the narrow pre-saturation window where within-group advantages are still nonzero. Accuracy peaks at **64%** at step 50, then drifts mildly downward to **59%** (step 75) and **56%** (step 100; step 25 vs. step 100 `p = 0.54`). Running longer past advantage saturation neither helps nor protects the peak.
+
+![Multi-turn GRPO repair curve by training step showing 48 of 52 points gained by step 25 before advantage saturation](/arxiv-visuals/arxiv-closing-the-tool-loop-rlvr-small-agents/fig1-presaturation-repair-curve.png)
+*Figure 1 from the paper (Section 5): On the collapsing Qwen-3.5-2B anchor, 48 of the 52 percentage-point gain arrives by step 25—precisely where within-group advantages saturate toward zero (red dashed line). Post-saturation training peaks at 64% (step 50) before drifting back toward 56%, still above the 4B SFT reference (53.7%, grey dashed).*
+
+2. **Per-turn credit assignment is secondary once structural rewards saturate (Section 5, Table 3).** Adding Fin-PRM-style heuristic per-turn credit scores **53.7%** (`54/53/54`, grounded `49.7%`) versus **58.7%** for outcome-only GRPO—consistently *lower* across all three seed pairings (`+41/−26`), though not statistically significant (`p = 0.086`). Multi-turn `LUSPO` (**55.3%**) and `Ω-Pure` (**57.3%**) are also statistically tied. Once the reward hits its structural-correctness ceiling, redistributing that same sparse scalar across turns cannot squeeze out more signal—the next bottleneck is **reward informativeness**.
+
+3. **Two infrastructure masquerades each moved scores 10–14 points—bigger than every single-turn RL difference (Section 6).**
+   - *Incident 1 — Runtime skill-document contamination:* A larger model mysteriously scored **34% vs. 51%** (`p ≈ 0.01`) against a smaller sibling, failing on malformed closing tags (`</call:skillname>` instead of `</call>`) absent from training data. Reading raw transcripts uncovered the culprit: an in-house rewrite of runtime skill docs had slipped bad closing tags into worked examples—and **imitation was inverted by scale**: the smartest model followed the broken runtime examples most faithfully, the mid-size model mostly resisted, and the smallest ignored them. Fixing two doc lines erased the "scale regression."
+   - *Incident 2 — Mid-evaluation backend API outage:* Anchor scores drifted across days, and single eval files mixed broken early trajectories with clean late ones. Counting transport-level backend `5xx`/timeout observations per run pinpointed an upstream API-path migration returning empty financial statement payloads. Fixing the backend moved the 4B anchor from **39.3% to 53.7%** (`+64/−21`, `p ≈ 3 × 10⁻⁶`) and 9B from **39.0% to 56.0%** (`p = 0.0076`)—over ten times larger than any single-turn RL delta.
+
+## Core Concepts
+
+Returning to our financial tool-use agent stuck reloading skills, three design concepts tie the diagnosis, repair, and audit together:
+
+1. **Open-Loop vs. Closed-Loop Rollout (Information vs. Exploration)**
+   Changing an RLVR pipeline from single-turn to multi-turn transforms what the reward function can *observe*. On our 2B agent, single-turn rollouts never run a second turn, so `70.9%` redundant skill reloads and `86–90/100` turn-cap failures are completely invisible during training; pumping up temperature (`0.9`) merely explores longer inside a blind objective (`53.0%`, null). Executing tools mid-rollout closes the causal loop so the exact same six-term reward finally sees—and extinguishes—the looping failure (`4.3% → 58.7%`).
+
+2. **Pre-Saturation Advantage Window**
+   In group-based RL (`GRPO`, `G = 4`), learning happens only while rollouts in the same group earn *different* rewards. Once nearly every group hits identical structural rewards (`frac_reward_zero_std → 0.85–1.0`), advantages collapse to zero. On the 2B repair curve (Figure 1), that window closes fast—by step 25 (`48/52` points gained)—turning steps 50–100 into zero-gradient drift under the KL anchor (`64% → 56%`). Without tracking group reward-zero fraction, teams mistake a silent flatline for steady convergence.
+
+3. **Environment Fingerprinting & Strict Completion Taxonomy**
+   An agent benchmark is a live distributed system, not a static file. Treating truncated outputs as completions (which an earlier harness bug did, inflating scores by tens of points; Section 2) or ignoring silent backend `5xx` errors (`39.3% → 53.7%`) turns infrastructure noise into fake paper claims. Recording per-run backend error counts, separating truncations/turn-caps/aborts, running `≥ 3` seeds, and diffing runtime-injected skill docs against training tag conventions makes small-model agent deltas actually measurable (Section 6).
+
+## The Insight
+
+**For small tool-use agents, the dominant failure of single-turn RLVR is not the loss formula or insufficient exploration—it is training on open-loop rollouts where multi-turn failure modes cannot even occur.**
+
+Within the tested scope (`Qwen-3.5` 2B–9B, LoRA SFT + GRPO-family RLVR in a multi-skill financial environment), swapping between seven single-turn objective variants is rearranging deck chairs on a blind objective. Putting the live tool loop inside training rollouts rescues a collapsed 2B model to match a 4B sibling at half the parameters—after which the bottleneck shifts rapidly (within ~25–50 steps) from loop closure to **graded reward informativeness** beyond binary structural checks.
+
+## A Critical Reading
+
+This is a model empirical engineering paper: rare willingness to publish a thorough seven-algorithm null result, crisp statistical hygiene (multi-seed runs, pooled exact McNemar tests, Bonferroni awareness), and candid documentation of two embarrassing infrastructure bugs that most teams quietly sweep under the rug. Several scope limits—most acknowledged candidly by the author in Section 7 and Appendix D—keep the conclusions properly bounded:
+
+- **Cross-scale rather than size-matched single- vs. multi-turn contrast:** Single-turn RLVR was swept on `Qwen-3.5-4B` (`53.7%` baseline), whereas multi-turn RLVR was run on the collapsing `Qwen-3.5-2B` anchor (`4.3%` baseline)—with no 2B single-turn RL arm and no 4B multi-turn RL arm (Section 5). While it is highly plausible that single-turn RL could not fix 2B's multi-turn reload loops either, the paper does *not* show whether multi-turn RL lifts an already-healthy 4B agent above `53.7%`—a crucial question for teams starting from a working anchor.
+- **Numeric grounding is necessary, not sufficient for full analytical correctness:** TrueAnswer measures loop closure, and the deterministic numeric-grounding grader checks that asserted numbers match or follow simple arithmetic on tool payloads within `1%` (Section 2, Appendix C). As the author explicitly notes, a grounded answer can still misread *what* a number means (e.g., citing revenue as net income). True end-to-end financial correctness remains unmeasured.
+- **Single domain, single model family, and small single-seed pockets:** All experiments run on `Qwen-3.5` inside one six-skill financial environment (`n = 100` eval tasks). The checkpoint repair trajectory (Figure 1) comes from one training seed, and the corrected-services `9B` SFT check (`56.0%`) is a single run (`n = 1`; Table 1, Appendix D).
+- **Heuristic turn-level credit vs. a learned PRM:** The finding that per-turn credit slightly trailed outcome-only GRPO (`53.7%` vs. `58.7%`, `p = 0.086`) relies on a lightweight rule-based process heuristic, not a trained financial process-reward model like Fin-PRM. A stronger learned PRM might still unlock gains once structural rewards saturate.
+- **On-policy `μ = 1` caveat:** Part of the seven-algorithm single-turn null is algebraic by construction at `μ = 1` (where importance ratios equal `1`, disabling clipping differences between GRPO, GSPO, and Chunk-IS; Section 4). Off-policy or multi-epoch updates (`μ &gt; 1`) could differentiate those ratio formulations more sharply—though they still could not fix failure-mode invisibility in single-turn rollouts.
+
+## What You Can Use
+
+Return to the practical problem of post-training a small (`2B–8B`) local tool-use agent on a finite GPU budget:
+
+1. **Stop tuning single-turn RLVR loss variants—move tool execution inside the rollout loop first.** Before switching from GRPO to GSPO, GDPO, or LUSPO, or turning up sampling temperature to keep entropy high, verify whether your evaluation failures happen *across turns* (redundant tool calls, turn-cap exhaustion, context-pressure truncations). If they do, open-loop single-turn RL cannot see them; executing the real tool environment during rollouts is the primary lever.
+2. **Monitor `frac_reward_zero_std` and evaluate early checkpoints (steps 20–50).** In multi-turn GRPO, `48` of `52` points arrived by step 25, right as within-group reward variance collapsed—and training past step 50 drifted slightly downward (`64% → 56%`). Log zero-variance group fraction every step, save dense early checkpoints, and once structural rewards saturate, invest in richer graded quality rewards rather than longer runs or heuristic per-turn credit reweighting.
+3. **Adopt the paper's four-part forensic hygiene before trusting any 5–15 point agent delta.** Separate truncations, turn-caps, and aborts in your scorer; log transport-level backend `5xx`/timeout counts as an **environment fingerprint** on every eval file; run at least **3 seeds** (`4B` SFT alone swung `47%–60%`) with paired exact McNemar tests; and **diff every runtime-injected skill doc or system prompt** against your training tool-call syntax so your smartest model doesn't faithfully imitate a typo in your docs.
+:::
+
+:::zh
+**论文**: [2612.11854](https://arxiv.org/abs/2612.11854) — *When the Loop Closes: Diagnosing and Repairing RLVR for Small Tool-Use Agents*
+**作者**: Ajitabh Kumar（IntelCast，印度孟买）
+**分类**: cs.LG, cs.AI, cs.CL
+**阅读范围**: 完整阅读 arXiv 原始 HTML 全文（`https://arxiv.org/html/2612.11854`，176,870 字节，SHA-256 `2b70529ace6f2327833c06f42374a00a75bf9af7fe8f3ace43fea4d9cb82d8a6`；含摘要、第 1–7 节、表 1–5 及附录 A–D，提取时剥离 LaTeXML 注释）。从配套 PDF 渲染并人工核查图 1 与图 2，正文全部复现。
+
+## 问题
+
+想象你正在训一个 20 亿参数的小模型（`Qwen-3.5-2B`），打算让它在本地当金融分析智能体。
+面对一道真实的多步研究题——拉取股价历史、算技术指标、查公司财报、再汇总出有据可查的结论——模型需要在多轮对话里先用 `<think>` 思考，再发出 `<call:name>{json}</call>` 格式的 XML 工具调用，去驱动本地部署的 6 个金融技能，拿到返回结果后再继续推进，直到给出最终答案（第 2 节）。
+
+你先按业内最标准的套路走：拿 **1,671** 条经过审计的多教师高质量轨迹（中位长度约 `13.6K` token），用 LoRA（`r = 32`）做监督微调（SFT）。
+看验证集上的下一个 token 预测准确率，成绩漂亮极了——2B 达到 **92.2%**（4B 为 `93.3%`，9B 为 `93.6%`，第 3 节）。
+
+可一旦把这只 2B 智能体放进真实的多轮评测集 **FinAgent-Eval-100**（`n = 100` 道分难度金融任务，表 1），它当场瘫痪。
+三个随机种子下，它只能完成 **4.3%** 的任务（分别为 `4/3/6` 题）。
+在 **100 题里有 86 到 90 题**直接撞上轮次上限——拆开轨迹一看，它发出的技能调用里竟然有 **70.9%** 是**反复重新加载已经处于激活状态的技能**，把全部步数白白烧在原地打转上（第 3 节）。
+就算把 SFT 训练轮数翻倍（从 `1.0` 轮训到 `1.44`、`2.0` 轮），完成率依然死死钉在 **4.3% / 4.0% / 3.0%**（`p = 1.0`），冗余重载率还是 **74%**，撞轮次上限仍是 **89/100**（第 5 节，附录 D）。
+
+按现在的默认剧本，接下来该请**可验证奖励强化学习（RLVR）**登场了——也就是把数学推理里大杀四方的 GRPO 以及各种序列级、分块级、多目标变体搬过来，在 SFT 之后做**单轮后训练**（每次采样单轮输出，用规则验证器打分，第 1 节）。
+
+可 Kumar 在状态健康的 `Qwen-3.5-4B` 锚点（SFT 基线 `53.7%`）上把 **7 种单轮 RLVR 算法**拉到同一起跑线严控对比，结果令人意外：**没有哪怕一种算法跑赢了 SFT 自身的种子波动**。
+更惊人的是，在彻底翻查原始轨迹之前，**两起悄无声息的基础设施事故**各自把评测分数拉偏了 **10 到 14 个百分点**，活生生伪装成了“大模型反不如小模型”或“新算法大涨十几个点”的假象。
+为什么 7 种主流单轮 RLVR 全军覆没？到底缺了什么，才能让小模型真正学会走完一整个工具调用闭环？
+
+## 翻译
+
+这篇论文像一部完整的故障侦探记：先做公平的跨尺寸摸底（第 3 节），再用训练遥测钉死单轮 RLVR 失效的三大机理（第 4 节），接着用**在采样中真正跑通多轮工具闭环**完成因果修复（第 5 节），最后把那两起差点骗过所有人的基础设施“李鬼”拆解成一套可复用的评测防伪协议（第 6 节）。
+
+理解单轮 RLVR 为何失灵，可以用一个贴切的画面：**想训练控球后卫打全场五对五，却每天只让他练单帧静态罚球**。
+你可以发明七种花样给这一记罚球算分（token 级、序列级、分块级、多目标解耦），甚至逼他换更刁钻的角度乱扔（调高采样温度、拉大熵）。
+但如果他在实战里真正的毛病是“拿到球在三分线外原地转圈直到 24 秒违例”（对应智能体的冗余重载死循环与轮次耗尽），单帧罚球练习里压根不会出现第二回合——教练的哨子（奖励函数）从头到尾都没见过这个毛病，自然无从纠正。
+
+```text
+  单轮 RLVR（开环采样）
+    题面 --> 模型只生成 1 轮 --> 校验格式与参数 --> 给奖励
+                                （永远看不到跨轮死循环与轮次耗尽！）
+                                7 种算法在 4B 上结果：50.0%–54.3% vs 53.7% SFT（全部归零）
+
+  多轮 RLVR（闭环采样）
+    题面 --> [模型调工具 -> 环境真执行 -> 拼回观测（最多 8 轮）] --> 同一套奖励
+                                （奖励直接看见重载死循环与轮次耗尽！）
+                                瘫痪 2B 模型结果：4.3% --> 58.7%（追平 4B SFT！）
+```
+
+### 第一幕：参数先买来“背词准度”，买不来无止境的智能体能力
+
+在动 RL 之前，第 3 节先用完全相同的 SFT 数据和修正后的评测框架横评 `Qwen-3.5-2B`、`4B`、`9B`（表 1），摸出三条底线：
+- **2B 存在陡峭的流程断崖**：2B 的 `TrueAnswer`（闭环完成率，即最终回复不再带工具调用起始标签）只有 **4.3% ± 1.5%**，`86–90/100` 题撞轮次上限。
+- **4B 到 9B 迅速撞上平台期**：在后端服务彻底修好后，4B 达到 **53.7% ± 6.5%**（三个种子 `54/47/60`——单看这 **13 个点的内部跨度**就足以警醒世人：只跑一个种子，多少所谓“算法提点”其实只是噪声！），9B 为 **56.0%**（单次运行，与 4B 合并精确 McNemar 检验 `+13/−12`，`p = 1.0`）。
+在早先服务异常阶段，4B（`39.3%`）和 9B（`39.0%`）同样毫无统计差异（`p = 1.0`）。
+虽然预测下一个 token 的准确率一路单调上升（`92.2% → 93.3% → 93.6%`），但从 4B 翻倍到 9B 买来的只是原本就懂的知识拟合，几乎没换来额外的工具闭环能力。
+
+### 第二幕：七种单轮 RLVR 配方，清一色归零
+
+第 4 节锁定 `Qwen-3.5-4B` 的 SFT 检查点（`53.7%`）、同一套 2,205 条独立训练题池（与 SFT 和 100 题评测集完全隔离）、同一预算（100 步）和同一套 6 项可验证奖励（把思考/调用格式、工具注册表与参数校验、数值合法性、轻量步骤启发式、未闭合调用惩罚与冗余重载惩罚加权相加；第 2 节式 1），横扫 **7 种单轮 RLVR 目标**（表 2，附录 A 表 4）：
+
+- **LUSPO**（长度无偏序列比率）：**54.3%**（`54/56/53`，`p = 0.89`）
+- **Token 级 GRPO**：**53.3%**（`50/55/55`，`p = 1.00`）
+- **Ω-Pure**（前缀最小值门控）：**52.7%**（`53/53/52`，`p = 0.80`）
+- **GDPO**（多目标解耦归一化）：**51.7%**（`52/52/51`，`p = 0.52`）
+- **GEPO**（`n = 2`）：**52.5%**（`p = 0.58`）
+- **Chunk-IS**（`n = 2`）：**51.0%**（`p = 0.14`）
+- **GSPO**（`n = 2`，窄裁剪带 `3e-4` / `4e-4`）：**50.0%**（名义上低于基线 `p = 0.04`，经 7 重 Bonferroni 校正后不再显著）
+
+7 种方法全数落在 SFT 锚点自己的 `47–60%` 波动带里。
+打开训练遥测（第 4 节，附录 B 图 2），三个结构性死结浮出水面：
+
+![单轮 RLVR 训练遥测图：组内奖励方差塌缩、梯度存活窗口萎缩，以及高温度熵注入后的表现](/arxiv-visuals/arxiv-closing-the-tool-loop-rlvr-small-agents/fig2-single-turn-saturation-telemetry.png)
+*论文图 2（附录 B）：所有七种单轮配方上，（a）组内奖励零方差比例在第 60 步前后全部飙升至 0.85–1.0，（b）有效梯度窗口随之萎缩；（c）将温度提到 0.9、有效批次拉到 16 后，策略熵在 3 倍步数内持续高出 35%，但最终评测仍停在 53.0% 纹丝不动。*
+
+1. **同策略重要性比率退化**：在每批采样只更新一次（完全同策略，`μ = 1`）的设定下，所有重要性采样比率恒等于 `1`，裁剪机制根本不会触发，token-GRPO、GSPO、Chunk-IS 和 LUSPO 在代数上统统退化成同一梯度的常数缩放。
+2. **组内奖励方差过早塌缩**：大约跑到**第 60 步**，每组 `G = 4` 条采样里有 **85% 到 100%** 拿到的奖励一模一样（图 2a）。
+组内归一化优势瞬间归零，梯度彻底静默，剩下的算力在看不见的空转里烧光——而常规总损失曲线根本显不出异样。
+3. **真实故障彻底隐身**：测试时真正杀死智能体的是跨轮行为（反复合法调用直到步数耗尽、上下文变长后截断工具标签），而单轮采样里这两种故障**压根不会发生**，完整性与卫生惩罚通道从第一步起就形同虚设。
+
+为了确认瓶颈到底是不是“探索不够”，作者做了一组**方差注入对照**（第 4 节，图 2c）：把采样温度拉高到 `0.9`、有效批次翻倍到 `16`，成功让策略熵在 **3 倍训练视野（300 步）内持续高出 35%**，梯度活得久得多——可评测成绩依然是 **53.0%**（`p ≈ 0.89`）。
+**瓶颈不在探索或算力，而在目标函数根本看不见故障信息。**
+
+### 第三幕：把工具闭环搬进采样，2B 瞬间起死回生
+
+既然病因是“奖励函数看不见多轮轨迹”，那就做最直接的因果验证：锚点、6 项奖励配方、题池与评测框架原封不动，唯一改动是**在 RL 采样过程中真正执行工具循环**（生成中途真调技能、拼回真实返回结果，最多 `8` 轮，第 5 节）。
+
+结果把原本彻底瘫痪的 `Qwen-3.5-2B` 一举救活（表 3，附录 C 表 5）：
+- **断崖式修复**：多轮结果级 GRPO 把 2B 完成率从 **4.3%**（`4/3/6`）直接拉到 **58.7%**（`56/61/59`，3 个种子；合并精确 McNemar `+503/−14`，**`p = 4.5 × 10⁻¹²⁹`**；每组单种子配对各自满足 `p ≤ 2.3 × 10⁻¹³`），以一半参数在统计上追平了 `Qwen-3.5-4B` 的 SFT（**53.7%**）与单轮 GRPO（**53.3%**）。
+- **核心病灶精准消除**：冗余技能重载从 **70.9%** 暴跌至 **1–7%**，撞轮次上限从 **86–90/100** 降到 **18–27/100**。
+- **不是“瞎停嘴”式伪闭环**：由于 `TrueAnswer` 只看模型是否停止调工具，作者同时用确定性的**数值溯源评分器**逐条核查——只有回答里断言的每个数字都能在工具返回载荷里找到原值或 1% 容差内的简单算术推导，才算过关（第 2 节，表 5）。
+结果显示，可溯源回答率同步从 **3.7%**（`3/3/5`）跃升到 **56.0%**（`55/55/58`），也就是说在已闭环的回答里 **90% 到 98%** 的数字都有真实工具载荷撑腰（4B SFT 为 `52.0%`）。
+
+### 三个最反直觉的副发现
+
+1. **52 分涨幅里，48 分在前 25 步就已落袋（第 5 节，图 1）。**
+把中间检查点挨个拉出来测，完成率在前 25 步就从 **4.0% 蹿到 52.0%**（`p &lt; 10⁻¹⁵`），正好卡在组内奖励方差还没归零的窄窗口里；第 50 步触顶 **64%** 后，第 75 步和第 100 步反而轻微回落到 **59%** 和 **56%**（第 25 步对比第 100 步 `p = 0.54`）。
+优势饱和之后继续拉长训练，既不涨分，也守不住峰值。
+
+![多轮 GRPO 按训练步数的修复曲线：52 分涨幅中有 48 分在第 25 步优势饱和前完成](/arxiv-visuals/arxiv-closing-the-tool-loop-rlvr-small-agents/fig1-presaturation-repair-curve.png)
+*论文图 1（第 5 节）：在瘫痪的 Qwen-3.5-2B 上，52 个百分点的总涨幅里有 48 分在前 25 步（红色虚线标记优势归零起点）就已经落袋；第 50 步达峰 64%，随后在零梯度漂移中回落至 56%，仍稳居 4B SFT 基线（53.7%，灰色虚线）之上。*
+
+2. **结构奖励一旦饱和，逐轮信用分配退居次席（第 5 节，表 3）。**
+加入类 Fin-PRM 的启发式逐轮信用打分后，2B 得分 **53.7%**（`54/53/54`，溯源率 `49.7%`），反倒在全部三对种子里一致略低于纯结果级 GRPO 的 **58.7%**（`+41/−26`，`p = 0.086` 不显著）；多轮 `LUSPO`（**55.3%**）与 `Ω-Pure`（**57.3%**）同样无显著拉开。
+当结果奖励已在“结构正确”处触顶，把同一份稀疏标量拆给每一轮并不能凭空生出新信息——此时真正的瓶颈已经转移到**奖励本身的信息量**。
+
+3. **两起基础设施“李鬼”各自撬动 10–14 个点，把所有单轮算法差异按在地上摩擦（第 6 节）。**
+   - **事故一：运行时技能文档污染。**
+   测试中一度出现诡异的“尺寸倒挂”：更大的模型只考 **34%**，远逊小模型 **51%**（`p ≈ 0.01`），满屏都是训练数据里从未出现过的错误闭合标签 `</call:skillname>`（正确应为 `</call>`）。
+   翻原始轨迹才抓出元凶：内部重写动态加载的技能文档时，在示例里不小心写错了闭合标签——结果**越大、指令跟随越强的模型越忠实地照抄了文档里的错例**，中等模型大多扛住了，最小模型根本没照抄。
+   改掉文档里的两行字，“尺寸倒挂”瞬间消失。
+   - **事故二：单次评测中途爆发后端接口故障。**
+   同一锚点隔天漂移十几个点，甚至同一份评测文件里前半段满是报错、后半段干干净净。
+   统计每条轨迹的传输层后端 `5xx`/超时次数后，精准定位到上游 API 路径迁移导致财报接口返回空载荷。
+   修好接口前后配对对比，64 题转好、21 题变差（`p ≈ 3 × 10⁻⁶`），4B 锚点直接从 **39.3% 跳到 53.7%**，9B 从 **39.0% 跳到 56.0%**（`p = 0.0076`）——比单轮扫描里任何两个算法之间的差距都大出一个数量级。
+
+## 核心概念
+
+回到那只原地打转的 2B 金融智能体，整篇论文靠三件核心概念把诊断、修复与防伪串成一线：
+
+1. **开环采样 vs 闭环采样（信息瓶颈，而非探索瓶颈）**
+   从单轮 RLVR 变形成多轮 RLVR，改的不是优化器，而是奖励函数的**视野**。
+   在 2B 智能体上，单轮采样永远走不到第二轮，因此 `70.9%` 的冗余技能重载和 `86–90/100` 的轮次耗尽在训练时完全不存在；光调高温度（`0.9`）只是在瞎着眼睛多走几步（`53.0%` 归零）。
+   把真实工具执行塞进采样循环后，同一套 6 项奖励立刻看见并掐灭了死循环（`4.3% → 58.7%`）。
+
+2. **饱和前优势窗口（Pre-Saturation Advantage Window）**
+   组内相对优化（如 `GRPO`，`G = 4`）只有在同组采样拿到**不同奖励**时才有梯度。
+   一旦绝大多数采样组都挤在相同结构分上（零方差比例 `0.85–1.0`），优势归零，学习戛然而止。
+   在 2B 修复曲线（图 1）上，这个窗口在第 25 步就基本关上（拿下 `48/52` 分），第 50 到 100 步沦为 KL 锚点牵引下的轻微漂移（`64% → 56%`）。
+   不盯紧组内零方差比例，团队极易把“早已没梯度”误当成“平稳收敛”。
+
+3. **环境指纹与严格完成分类（Forensic Reporting Protocol）**
+   智能体评测连着活生生的工具服务和动态文档，不是静态题库。
+   早期评分脚本曾把截断输出误算成完成，白白虚增几十个点（第 2 节）；后端接口故障更直接制造了 14 个点的伪差距。
+   把截断、轮次耗尽、中止严格拆账，给每次运行打上后端 `5xx`/超时计数**环境指纹**，坚持 3 种子配对精确 McNemar 检验，并定期比对运行时注入文档与训练标签规范，才能让小模型评测的数字真正可信（第 6 节）。
+
+## 洞见
+
+**小尺寸工具智能体在单轮 RLVR 里训不动，核心往往不是损失函数不够新、也不是采样探索不够大，而是开环采样让奖励函数从头到尾都没见过跨轮故障。**
+
+在论文实测边界内（`Qwen-3.5` 2B–9B、LoRA SFT + GRPO 家族、多技能金融环境），在单轮设定下轮番折腾七种重要性采样变体几乎全是白费力气；一旦让训练采样跑进真实多轮闭环，2B 模型几十步内就能摆脱死循环并追平两倍参数的 4B SFT。
+而闭环打通之后，瓶颈会迅速转向**超越“格式/结构过关”的细粒度质量奖励**。
+
+## 博导审稿
+
+这是一篇极为罕见、敢把“7 种算法全归零”和“自家两起乌龙事故”摊在台面上讲透的硬核工程论文。
+统计规范（多种子、合并精确 McNemar、多重检验意识）和故障溯源功底都远超同类工作平均水准。
+但对照原文（第 7 节与附录 D 也相当坦诚），有几条关键边界与待补实验必须分清：
+
+- **单轮 vs 多轮的对照是跨尺寸的，而非同尺寸齐平**：7 种单轮 RLVR 扫的是 `Qwen-3.5-4B`（`53.7%` 基线），多轮 RLVR 跑的是瘫痪的 `Qwen-3.5-2B`（`4.3%` 基线），原文**既没有 2B 单轮 RL 对照组，也没有 4B 多轮 RL 对照组**（第 5 节）。
+虽然从机制上极难想象单轮 RL 能救活 2B，但更关键的悬念在于：**把多轮闭环加到本来就健康的 4B 模型上，能不能把它从 `53.7%` 往上顶穿 `70%+`？** 论文没有给出答案。
+- **数值溯源是正确性的必要条件，而非充分条件**：`TrueAnswer` 只测有没有正常停下来，数值溯源检查每个数字是否与工具载荷匹配（1% 容差内，第 2 节、附录 C）。
+作者自己也点明：一个“数字全可溯源”的回答仍可能张冠李戴（比如把营收当净利润报出来），端到端的金融分析准确率仍有待更强评判器验证。
+- **单一领域、单一模型家族与局部单种子样本**：全部实验都局限在 `Qwen-3.5` 家族与一个 6 技能金融环境（`n = 100` 评测题）；图 1 的步数修复曲线仅基于单个训练种子，服务修好后的 `9B` 评测（`56.0%`）也只有单次运行（表 1、附录 D）。
+- **逐轮信用用的是规则启发式，而非训练好的过程奖励模型（PRM）**：第 5 节发现逐轮信用略逊纯结果 GRPO（`53.7%` 对比 `58.7%`，`p = 0.086`），但其打分器只是轻量规则启发式，而非 Fin-PRM 级别的可学习过程奖励模型；在结构分饱和之后，更强的学习型 PRM 仍可能改变格局。
+- **完全同策略（`μ = 1`）下的代数必然性**：单轮扫描在 `μ = 1` 下让所有重要性比率恒为 `1`，本质上天然抹平了 GRPO、GSPO、Chunk-IS 的裁剪差异（第 4 节）。
+若切到多轮重用采样（`μ &gt; 1`）的离策略更新，不同比率构造或许会显出分化——尽管依然解决不了单轮采样看不见跨轮故障的硬伤。
+
+## 启发
+
+回到开头你手头正在调一个小尺寸（`2B–8B`）本地工具调用智能体的真实工程现场：
+
+1. **别再在单轮 RLVR 里死磕换损失函数，先把真实工具循环接进训练采样。**
+在把 GRPO 换成 GSPO、GDPO、LUSPO，或者拉高温度做熵注入之前，先抽 20 条失败测试轨迹看一眼：如果主要死因是跨轮重复调工具、撞步数上限或长上下文截断，单轮 RL 根本看不见这些故障，把工具执行搬进 rollout 才是第一杠杆。
+2. **全程监控 `frac_reward_zero_std`，并且密集保存前 20–50 步的早中期检查点。**
+在多轮 GRPO 里，52 分涨幅的 48 分在第 25 步优势归零前就已完成，第 50 步之后继续训反而微跌（`64% → 56%`）。
+别只盯着总 loss 曲线傻跑到终点——一旦组内零方差比例逼近 `0.85+`，立刻把精力转向设计更有区分度的分级质量奖励，而不是拉长步数或硬加规则逐轮拆权。
+3. **在相信任何 5–15 分的智能体“提点”前，先跑完这套四件套防伪体检。**
+把截断、轮次耗尽、异常中止拆开记账；给每份评测日志打上后端 `5xx`/超时的**环境指纹**；至少跑 **3 个种子**（光 4B SFT 就能在 `47%–60%` 间摆动 13 个点）并做配对精确 McNemar 检验；最后，**把所有运行时动态注入的技能文档、提示词模板跟训练时的工具标签格式做一次 diff**——小心你最聪明的模型正一丝不苟地照抄文档里的错别字。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.11854 | SHA-256: 2b70529ace6f2327833c06f42374a00a75bf9af7fe8f3ace43fea4d9cb82d8a6 | Full original arXiv HTML (Abstract, Sections 1-7, Tables 1-5, Appendices A-D) read completely with LaTeXML annotations stripped; Figures 1 and 2 rendered from companion PDF, visually inspected, and reproduced cleanly. */}
