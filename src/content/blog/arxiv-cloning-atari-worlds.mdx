@@ -1,0 +1,154 @@
+---
+title:
+  en: "Cloning Atari Worlds: How Digital State Regeneration Turns Neural World Models Into Exact Simulators"
+  zh: "把游戏学进权重，两万帧不漂移"
+description:
+  en: "Claws trains 34M-parameter Transformers on Atari RAM transitions with per-step discrete byte commitment, reproducing 93.4% of 17,290 unseen-agent episodes (up to 20,000 frames) without a single wrong byte—and training RL agents that match real-emulator performance."
+  zh: "Claws 在 26 款雅达利游戏的内部状态转移上训练 3400 万参数 Transformer，通过每步离散字节再生消除误差累积，在 17,290 局未见智能体的完整对局中实现 93.4% 全程零误差，并在其中训出与真模拟器齐平的强化学习智能体。"
+date: 2026-12-11T02:06:24+08:00
+paperDate: 2026-12-08
+tags: ["arxiv", "ai", "world-models", "reinforcement-learning", "atari", "transformers"]
+image: "/arxiv-visuals/arxiv-cloning-atari-worlds.png"
+---
+
+:::en
+
+**Paper:** [Cloning Atari Worlds: Learning Games in the Weights](https://arxiv.org/abs/2612.13841) ([HTML](https://arxiv.org/html/2612.13841), [PDF](https://arxiv.org/pdf/2612.13841.pdf))
+**Authors:** Zaishuo Xia, Shawheen Naderi, Weyl Lu, Yubei Chen (University of California, Davis)
+**Categories:** cs.CV
+**Reading scope:** Full original arXiv HTML (Sections 1–7 and Appendices A–L, Tables 1–8; Figures 1–5 inspected directly from the companion PDF).
+
+---
+
+## The Problem
+
+Try running a modern neural video world model—say, DIAMOND or IRIS—for one full game of *Seaquest* or *Breakout*. The first few seconds look eerily playable. Then an enemy disappears, a score digit smudges, or a hidden oxygen timer quietly slips out of sync. On 48 episodes across 12 Atari games driven by DIAMOND's own agent, DIAMOND loses the true game state after a median of **4.7 seconds** and IRIS after **2.0 seconds**; each survives to the end of only 1 episode out of 48 (Section 4.2, Figure 3a, Appendix F).
+
+Even a model that gets **99.9%** of single frames right cannot survive a full game: across a median episode of roughly 6,400 frames, a 0.1% per-step error rate leaves less than a **0.2%** probability of reaching the end without a single mistake (Section 1). Because of this compounding drift, world models have split into two incompatible camps: *learned* models that look vivid but drift into hallucination, and *exact* models whose rules were hand-written or compiled as code rather than learned from data.
+
+Can a neural network learn a complete interactive console game from transitions alone—zero source code, zero hand-written rules—and run tens of thousands of frames in closed loop faithfully enough to replace the original emulator?
+
+## The Explanation
+
+The authors introduce **Cloning Atari Worlds (Claws)** and show that learning from data and exact simulation are not enemies—provided the model stops feeding continuous approximations back into itself. Instead of predicting pixels from a sliding window of past frames, Claws separates **dynamics** from **rendering** and builds the dynamics loop around three architectural choices (Section 3, Figure 2):
+
+1. **Persistent Memory Instead of a Frame Window (Section 3.1):** An Atari screen hides invisible state—off-screen timers, mode flags, and internal counters. Across 333 million frames of natural play in 15 games, the authors prove that *any* deterministic predictor seeing even the last 64 rendered frames (`K = 64`, over a full second of play) faces an irreducible ambiguity floor between 2.5×10^-6 (*Freeway*) and 5×10^-4 (*Up'n Down*)—and in *Seaquest*, ambiguity stops shrinking altogether after `K = 8` (Section 5.1, Figure 4a). Claws therefore carries a compact persistent byte vector `x_t` audited from the console's 128-byte RAM (`n` between 18 bytes in *Pong* and 118 bytes in *Q\*bert*; Appendix A, Table 2), plus explicit runtime inputs `u_t` for games whose transitions depend on off-RAM hardware collision registers or random draws.
+2. **Digital Regeneration at Every Step (Section 3.2):** Each frame, an 8-layer Transformer (`d = 512`, 8 heads, SwiGLU, ~34M parameters; Appendix B) takes the current state bytes, the player's action `a_t`, and any runtime input `u_t`, scores all 256 possible integer values for every byte, and **commits each byte to its single most likely integer (`argmax`)** before feeding it back as the next step's input. Think of it—as an illustrative analogy—like a digital signal repeater on a fiber-optic line rather than an analog amplifier: any sub-threshold numerical noise inside the network is wiped completely clean at every hop. Step 10,000 inherits zero floating-point residue from the 9,999 steps before it.
+3. **Transition Coverage With Single-Step Supervision (Section 3.3):** Because every step prior to the first wrong byte starts from an *exact* emulator state, Claws needs no multi-step rollout training, scheduled sampling, or noise injection—pure single-step teacher-forced cross-entropy suffices. The real bottleneck shifts from rollout horizon to **transition coverage**: exposing the model to rare late-game interactions via an emulator-based MPC planner, teacher uncertainty selection, and all-action expansion at key states (Appendix B).
+
+Meanwhile, a separate **memoryless renderer** (8.6–10.7M parameters; Appendix D) maps the predicted state bytes to the native 210×160 screen via 128-way Atari palette classification. Crucially, rendered pixels are a side output that *never* feeds back into the dynamics Transformer—so an occasional stray pixel stays on the screen and cannot poison the physics (Section 3.4).
+
+![Figure 2 from Cloning Atari Worlds: Digital state representation, 256-way per-byte classification, integer feedback with decoupled pixel rendering, and drift turning into a single identifiable first error.](/arxiv-visuals/arxiv-cloning-atari-worlds/fig2-digital-state.png)
+*Figure 2 (original from Xia et al., arXiv:2612.13841): Claws represents the game as a row of bytes, classifies each byte over 256 discrete values, and feeds only the committed integers back into the Transformer—turning continuous analog drift into a binary sequence that matches the emulator exactly until a single identifiable first error.*
+
+## Core Concepts
+
+- **Digital Signal Regeneration in Rollouts:** In a matched Freeway/Seaquest control with identical frozen random codebooks and training recipes (Section 5.2, Figure 4b–c, Appendix H), a continuous regression head finishes **0 of 256** held-out Freeway episodes (259 wrong steps across 2.1M frames—roughly one slip per episode), whereas the discrete cross-entropy head finishes **256 of 256** (and **245 of 256** vs. **3 of 256** in *Seaquest*). Under per-step Gaussian noise injected into fed-back byte embeddings across 24 main models (Section 5.2, Appendix I), any perturbation that does not cross a decision boundary is attenuated in a single forward pass by a median factor of **3×10^-9** on soft outputs (and strictly **0** under hard `argmax`), making rollout survival track single-step flip rates with Pearson `r = 0.96`.
+- **Whole-Episode Exactness:** The authors' primary metric is brutal: one wrong byte in one frame fails the entire episode (up to 20,000 frames, or up to 2.4 million consecutive self-fed byte decisions; Section 4.1–4.2).
+- **First-Error Forensics &amp; Targeted Rule Repair:** Because rollouts stay bit-exact until their first mistake, every failure can be traced via emulator perturbations to its exact causal bytes (Section 6.1, Figure 5a). On a 13-game diagnostic census (949 failing episodes), combinations of causes seen fewer than 10 times in training account for **44%** of first errors versus only **3%** of correct predictions—failing roughly **400×** more often than covered combinations (and **76%** of 645 first errors / ~220× higher rate on the 25 main-table models; Appendix K). In *Q\*bert*, adding just **4.4%** targeted timer-swap transitions (excluding every value pair in the 406 held-out test swaps) slashes held-out swap errors from **396/406 to 0/406**, while an equal volume of perturbed ordinary states leaves **406/406** wrong (Section 6.2, Figure 5b). Interchange interventions confirm the missing byte-to-byte dependency literally forms inside the Transformer between training steps 4,000 and 5,500.
+
+## The Insight
+
+Long-horizon error accumulation has long been treated as an unavoidable law of neural dynamics models. Claws demonstrates that **compounding drift is a property of continuous feedback, not of neural learning itself**: commit the state to a closed discrete representation at every step, and rollouts stop drifting with time—failing only when they encounter an uncovered rule.
+
+Across **26 Atari games**, Claws clears all three simulator-grade tests (Section 4, Table 1, Figure 3):
+
+1. **Whole episodes without a single wrong byte (Same-Policy):** **94.7%** whole-episode exactness (**6,305 of 6,656** held-out episodes averaging &gt;12,000 frames) and **99.9994%** single-step exactness (only 466 wrong transitions in 82.4 million frames). Four games (*Asterix*, *Breakout*, *Freeway*, *Pong*) make zero errors across all 256 held-out episodes; in *Freeway*, all 256 episodes of 8,191 frames are state-exact and 235 are pixel-identical in every single pixel across 2.1M frames. Uncapped demos in Figure 1a stay 100% pixel-identical for **108,000 frames** in *Seaquest* and **39,937 frames** in *Crazy Climber*.
+2. **Unseen external agents:** Tested on **17,290 complete episodes** (up to 20,000 frames; 119 million frames total) played by four agent families that contributed *zero* training data—DIAMOND, IRIS, DQN, and PPO—Claws achieves **99.999%** exact next-state accuracy (1,139 first errors total) and **93.4%** whole-episode exactness (**16,151/17,290**: 95.8% IRIS, 93.3% DIAMOND, 90.7% DQN, 89.1% PPO). On the 48-episode comparison against pixel world models (Figure 3a), Claws preserves exact state to the end in **47 of 48** episodes versus 1 of 48 for DIAMOND and IRIS.
+3. **Under an adversarial RL optimizer:** PPO agents trained for **10 million steps** entirely inside Claws and evaluated zero-shot in the real Atari emulator achieve a median score ratio of **1.01** (95% CI `[0.97, 1.03]` over 25 games; ≥0.90 in 20 of 25 games; Figure 3b, Table 1). Pixel-PPO agents trained solely from Claws's rendered frames reach **92–100%** of emulator-trained scores in *Seaquest*, *Frostbite*, *Asterix*, and *Crazy Climber* (Section 4.4, Figure 1b).
+
+![Figure 3 from Cloning Atari Worlds: Episode state-survival comparison against DIAMOND and IRIS over 48 episodes, and zero-shot emulator transfer scores of PPO agents trained inside Claws across 25 games.](/arxiv-visuals/arxiv-cloning-atari-worlds/fig3-simulator-tests.png)
+*Figure 3 (original from Xia et al., arXiv:2612.13841): (a) On 48 episodes across 12 games, DIAMOND and IRIS lose the game state within a median of 4.7 s and 2.0 s, whereas Claws holds exact state to the end in 47 of 48 episodes. (b) PPO agents trained for 10M steps inside Claws transfer zero-shot to the real emulator with a median relative score of 1.01 across 25 games.*
+
+## A Critical Reading
+
+The results are genuinely striking, and the appendices deserve credit for documenting four crucial boundaries with unusual rigor:
+
+1. **Claws operates on audited emulator RAM—and 12 of 26 games are not fully autonomous.** Unlike DIAMOND or IRIS, Claws does not discover its state from raw pixels; it relies on ground-truth Atari RAM bytes pruned by an emulator closure audit (Appendix A). Furthermore, only **14 of 26 games** run purely from player actions (`a_t`). The other **12 games** require per-step runtime inputs `u_t` read from the emulator at execution time: 7 games need off-RAM TIA hardware collision or video-chip registers, and 5 stochastic games receive per-step PRNG random draws (Appendix A, Table 2). During RL training on those 12 games, the real emulator still steps in parallel to supply `u_t`, even though the agent only sees Claws's predicted state.
+2. **Intra-frame computational depth breaks single-pass Transformers (*Battle Zone*, Appendix C).** One of the paper's most illuminating findings sits in Appendix C: on the 3D tank game *Battle Zone*, the standard single-pass 8-layer Transformer collapsed to **28.9%** same-policy and **47.5%** external episode exactness—not from missing data, but because a single 60 Hz frame executes 16-bit fixed-point perspective division, `atan2` bearings, and an un-cleared 6502 CPU carry flag (`ADC` without `CLC`) carried across unrelated routines. Lifting *Battle Zone* to 73.8% same-policy and 91.7% external exactness required up to **7 sequential Transformer passes per frame** supervised with **13 emulator scratchpad helper bytes** during training. Complex single-step logic still hits a fixed-depth wall.
+3. **Heavy data budgets and steep out-of-distribution coverage cliffs.** Training consumes **6.7M to 129.4M emulator transitions per game** collected with an MPC planner plus teacher-guided key-state all-action expansion (Table 2, Appendix B)—orders of magnitude more environment interaction than Atari-100k benchmarks (as Appendix F explicitly cautions). And when an unseen agent plays far past the training planner's frontier, exactness can plummet: *Kangaroo* drops to **13.3%** under DIAMOND and **15.7%** under DQN, *James Bond* drops to **9.8%** under PPO (Table 1), and across 16 additional games the stronger C51 agent averages **76.4%** exactness (Appendix E). In *Bank Heist*, planner-only data yielded 0% exactness on DQN/PPO until 20% RL trajectories were mixed in, lifting external exactness from **24.1% to 88.0%** (Section 6.3).
+4. **The pixel-to-discrete-state leap remains open.** Atari 2600 hands you a clean 128-byte discrete ground truth. Discovering a minimal, closed, noise-regenerating latent state *directly from raw video* in continuous, noisy 3D worlds—where exact bit-matching does not exist—remains the central open challenge acknowledged in Section 7.
+
+## What You Can Use
+
+- **Decouple visual rendering from world dynamics.** Never feed rendered pixels back into your dynamics predictor if you can maintain a compact internal state. Even when Claws's renderer had 29 single-pixel errors across 2.1M *Freeway* frames, keeping rendering strictly read-only ensured zero errors ever entered the physics (Section 4.2).
+- **Replace continuous state feedback with discrete commitment (or test contraction explicitly).** If you build autoregressive simulators, agent memory loops, or latent world models that degrade over long horizons, test whether your latent dynamics actually contract onto discrete attractors: inject small Gaussian noise into the fed-back state (Appendix I) and check whether perturbations shrink toward zero or amplify across steps.
+- **Treat world-model evaluation as adversarial optimization plus coverage forensics.** Visual fidelity (FVD/PSNR) hides broken physics. Run policies *never seen during world-model training*—and better yet, run an RL optimizer inside the model to hunt for reward exploits. When rollouts break, inspect whether failures concentrate on low-coverage state-action interactions (fixable with targeted data, as in *Q\*bert* and *Bank Heist*) or on missing hidden state / insufficient per-step compute depth (as in *Battle Zone*).
+
+:::
+
+:::zh
+
+**论文：** [Cloning Atari Worlds: Learning Games in the Weights](https://arxiv.org/abs/2612.13841)（[HTML 原文](https://arxiv.org/html/2612.13841)，[PDF 原文](https://arxiv.org/pdf/2612.13841.pdf)）
+**作者：** Zaishuo Xia, Shawheen Naderi, Weyl Lu, Yubei Chen（加州大学戴维斯分校）
+**分类：** cs.CV
+**阅读范围：** 完整阅读 arXiv 原始 HTML 全文（第 1–7 节及附录 A–L、表 1–8，并直接核查配套 PDF 中的图 1–5）。
+
+---
+
+## 问题
+
+试着让当下最前沿的像素级神经网络世界模型——比如 DIAMOND 或 IRIS——从头到尾跑完一局完整的《深海寻宝》（Seaquest）或《打砖块》（Breakout）。
+头几秒画面栩栩如生，仿佛真在玩主机游戏。
+但没过多久，敌人凭空消失、分数数字糊成一团，或是屏幕外的氧气计时器悄然错位。
+在 12 款雅达利游戏的 48 局同源测试中，DIAMOND 中位数仅 **4.7 秒**就丢失了真实游戏状态，IRIS 更是在 **2.0 秒**内就跑偏，两者各自都只撑完 48 局里的 1 局（第 4.2 节、图 3a、附录 F）。
+
+哪怕一个模型单帧准确率高达 **99.9%**，依然完不成一局完整游戏：在一局中位数约 6,400 帧的对局里，每帧哪怕只有千分之一的失误率，整局零误差跑完的概率也低于 **0.2%**（第 1 节）。
+正因为误差不断滚雪球，世界模型长期割裂成两个阵营：「学出来的」画面逼真但很快漂移失真；「精确的」全靠人手写代码或把程序编译进权重，而不是从交互数据里学出来的。
+
+神经网络到底能不能不看一行游戏源码、不写任何手工规则，仅凭交互转移数据就把整套主机游戏「学进权重」，并且在数万帧闭环推演中精确到足以替代原始模拟器？
+
+## 翻译
+
+作者提出了 **Claws（Cloning Atari Worlds）**，证明「从数据学习」与「精确模拟」并不矛盾——关键在于彻底告别「把连续近似值一步步喂回给自己」的做法。
+Claws 把**动力学演进**与**画面渲染**拆开，并用三项核心设计把模糊的累积漂移改造成了精确的数字系统（第 3 节、图 2）：
+
+1. **用持久状态记忆取代历史帧窗口（第 3.1 节）：**游戏画面永远藏着看不见的内部状态，例如离屏计时器、隐藏阶段标志和内部计数器。作者在 15 款游戏的 3.33 亿帧真实对局上证明，哪怕把过去 64 帧（超过整整 1 秒画面）全部喂给任意确定性预测器，依然存在无法消除的不可约误差下界（从《过马路》Freeway 的 2.5×10^-6 到 Up'n Down 的 5×10^-4），而在《深海寻宝》中窗口拉长到 8 帧之后误差就彻底不再下降（第 5.1 节、图 4a）。因此 Claws 不读过去帧，而是维护一条紧凑的持久字节向量 `x_t`——经模拟器闭包审计从 128 字节雅达利内存中筛出，长度在 18 字节（Pong）到 118 字节（Q\*bert）之间（附录 A、表 2），必要时辅以帧内运行时输入 `u_t`。
+2. **每步数字再生（Digital Regeneration，第 3.2 节）：**每一帧，一个 8 层 Transformer（隐藏维 512、8 头、SwiGLU，约 3400 万参数；附录 B）接收当前状态字节、玩家动作 `a_t` 及运行时输入 `u_t`，对每个字节的 256 种可能取值打分，然后**立刻裁决出最可能的整数（`argmax`）并只把这个离散整数喂回下一步**。打一个示意性的比方：这就像光纤通信里的数字信号中继器，而不是模拟放大器——只要内部计算噪声没有跨过判决边界，就会在当前这一跳被彻底清零。第 10,000 步不会继承前面 9,999 步的任何浮点残差。
+3. **单步监督 + 转移覆盖（第 3.3 节）：**既然在首次出错之前，每一步都从精确无误的真实状态出发，训练时就不再需要多步展开、计划采样或加噪微调——纯粹的单步教师强制交叉熵就足够了。真正的瓶颈不再是推演长度，而是**转移覆盖率**：用基于模拟器的模型预测控制规划器深入后期关卡，由教师模型挑出高不确定性或罕见变化的关键状态，再在关键状态上穷举所有合法动作做单步展开（附录 B）。
+
+与此同时，一个完全独立的**无记忆渲染器**（860 万—1070 万参数；附录 D）将预测出的状态字节映射为原生 210×160 画面（逐像素做 128 色雅达利调色板分类）。
+最关键的是，渲染出的像素只是旁路输出，**绝不回流**给动力学 Transformer——哪怕某帧画错一个像素，它也只停留在屏幕上，绝不会污染物理规则（第 3.4 节）。
+
+![论文图 2：Claws 数字状态世界模型架构——紧凑字节状态、256 类离散判决、整数回流与旁路像素渲染、以及漂移转化为单一可定位首错](/arxiv-visuals/arxiv-cloning-atari-worlds/fig2-digital-state.png)
+*图 2（取自原论文 Xia et al., arXiv:2612.13841）：世界状态被表示为一行整数字节，Transformer 为每个字节在 256 个离散值中选出胜者并直接回喂，像素仅作为旁路渲染输出；模拟浮点漂移由此转化为直到「第一次判错」前与模拟器逐字节完全一致的数字轨迹。*
+
+## 核心概念
+
+- **闭环推演中的数字再生：**在《过马路》和《深海寻宝》的严格对照实验中，作者固定同一套随机词表、同一网络与训练配方，只改变输出损失与回喂方式（第 5.2 节、图 4b–c、附录 H）。结果连续回归头在 256 局《过马路》里 **0 局**全程精确（210 万帧里仅错 259 步，恰好平均每局错一步），而离散分类头跑出了 **256 / 256** 全胜（《深海寻宝》为 **245 / 256** 对 **3 / 256**）。对 24 个主模型每步向回喂嵌入注入高斯噪声测试发现（第 5.2 节、附录 I），未跨过判决边界的微扰在单步前向中即被软输出衰减到中位数 **3×10^-9**（硬 `argmax` 直接归零），整局存活率完全由单步翻转率决定（皮尔逊相关系数 `r = 0.96`）。
+- **整局精确率（Whole-Episode Exactness）：**作者采用了近乎苛刻的验收口径——长达 20,000 帧、最多包含 240 万次连续自回归字节判决的一整局里，只要有一帧错了一个字节，整局即判失败（第 4.1–4.2 节）。
+- **首错取证与定向补数教规则：**由于首次出错前每一步都绝对精确，任何失败都能通过模拟器单字节扰动定位出真正的因果字节（第 6.1 节、图 5a）。在 13 款游戏的 949 局失败样本普查中，训练集出现少于 10 次的新因果组合占了 **44%** 的首错，却仅占正确预测的 **3%**，失误率比已覆盖组合高出约 **400 倍**（25 个主表模型在 645 个首错中更是高达 **76%**，失误率高约 220 倍；附录 K）。在《Q\*bert》中，两个计时器字节在罕见状态下会逐帧互换数值，原模型在 406 次留出互换中错掉 **396 次**；仅补充 **4.4%** 覆盖该互换机制的数据（并剔除测试集出现过的所有数值对），留出错误立刻从 **396 降到 0**，而补充等量普通扰动数据后依然 **406 全错**（第 6.2 节、图 5b）。因果互换干预实验证实，两个字节之间的新通路正是在第 4,000 到 5,500 训练步之间被数据「长」进了网络权重里。
+
+## 洞见
+
+长期以来，大家把「长时序误差滚雪球」当成了神经网络世界模型的宿命。
+Claws 给出了一个极具启发性的反驳：**累积漂移是连续反馈的产物，而不是神经网络学习的必然宿命。**
+只要把状态收束进闭合的离散表示并在每一步重新再生，模型就不会随时间自然老化，它只会在撞上数据没教过的规则时才停下来。
+
+在 **26 款雅达利游戏**上，Claws 通过了从易到难三道「模拟器级」大考（第 4 节、表 1、图 3）：
+
+1. **整局零字节错误（同策略留出测试）：**闭环运行 6,656 局平均超过 12,000 帧的对局，**94.7%**（6,305 局）从第一帧到最后一帧一字节不差，单步精确率达 **99.9994%**（8242 万帧仅错 466 步）。《Asterix》《Breakout》《Freeway》《Pong》四款游戏 256 局全零误差；《Freeway》全部 256 局（每局 8,191 帧）状态全对，其中 235 局连全部 210 万帧的每一个像素都与真模拟器分毫不差。不设帧数上限时，图 1a 展示的《深海寻宝》连续 **108,000 帧**、《疯狂攀登者》连续 **39,937 帧**全程逐像素一致。
+2. **扛住训练从未见过的外部智能体：**换上四大家族（DIAMOND、IRIS、DQN、PPO）完全没参与训练数据的玩家，实测 **17,290 局**完整对局（最长 20,000 帧、总计 1.19 亿帧），Claws 单步精确率仍达 **99.999%**（共 1,139 次首错），整局零误差率 **93.4%**（16,151 / 17,290：IRIS 95.8%、DIAMOND 93.3%、DQN 90.7%、PPO 89.1%）。在 12 款游戏 48 局的横向对照中（图 3a），Claws 有 **47 / 48** 局保持精确状态到终局，而 DIAMOND 和 IRIS 各仅撑完 1 局。
+3. **扛住强化学习优化器的「找漏洞」压测：**强化学习优化器是最刁钻的玩家——世界模型只要算错一处奖励，策略就会立刻钻空子刷分。作者直接在 Claws 里从头训练 PPO 智能体 1000 万步，再零样本放回真实雅达利模拟器打分，25 款游戏相对真模拟器训练智能体的中位得分比达到 **1.01**（95% 置信区间 `[0.97, 1.03]`，20 款不低于 0.90；图 3b、表 1）。即便只看 Claws 渲染器输出的像素帧训练 PPO，在《深海寻宝》《Frostbite》《Asterix》《疯狂攀登者》四款游戏上也能达到真模拟器训练成绩的 **92%–100%**（第 4.4 节、图 1b）。
+
+![论文图 3：在 48 局同源对比中 Claws 与 DIAMOND、IRIS 的状态保持时长对比，以及完全在 Claws 内训练的 PPO 智能体在 25 款真实游戏上的零样本得分比](/arxiv-visuals/arxiv-cloning-atari-worlds/fig3-simulator-tests.png)
+*图 3（取自原论文 Xia et al., arXiv:2612.13841）：（a）12 款游戏 48 局同动作推演中，DIAMOND 与 IRIS 中位 4.7 秒和 2.0 秒即丢失状态，Claws 则在 47 局中全程保持精确。（b）完全在学习世界内训练 1000 万步的 PPO 智能体，直接放回真实模拟器的 25 游戏得分比中位数为 1.01。*
+
+## 博导审稿
+
+这篇工作的数据扎实程度令人印象深刻，而且附录坦诚披露了四条非常关键的能力边界：
+
+1. **状态来自模拟器真实内存，且 26 款游戏里有 12 款并非完全独立运行。**与纯像素世界模型不同，Claws 并没有从视频里自动发现状态，而是直接读取并审计了雅达利 128 字节内存（附录 A）。更关键的是，26 款游戏里只有 **14 款**能仅凭玩家动作 `a_t` 完全自治运行；另外 **12 款**每帧仍依赖外部传入的运行时输入 `u_t`——其中 7 款需要内存之外的 TIA 视频芯片硬件碰撞寄存器，5 款随机性游戏每帧接收模拟器伪随机数（附录 A、表 2）。在这 12 款游戏里训练强化学习智能体时，底层仍需并行步进一台模拟器来提供 `u_t`。
+2. **帧内计算深度撞墙：《Battle Zone》的 7 步草稿纸破局（附录 C）。**全篇最具深度的失败分析藏在附录 C：在第一人称 3D 坦克游戏《Battle Zone》上，标准单遍 8 层 Transformer 同策略整局精确率骤降到 **28.9%**，外部仅 **47.5%**。原因不是数据不够，而是该游戏在 60 Hz 单帧内串行执行了 16 位定点透视除法、反正切查表，甚至踩中了 6502 处理器一处未清零进位标志（`ADC` 前漏写 `CLC`）跨子程序串扰的硬件玄学。为了把它拉回到 73.8%（同策略）和 91.7%（外部），作者不得不让同一 Transformer 每帧最多串行跑 **7 遍**，并在训练期监督 **13 个模拟器辅助草稿字节**（相当于帧内思维链）。这清楚标出了固定深度前向网络的计算深度上限。
+3. **数据开销庞大，且越界覆盖存在悬崖效应。**每款游戏训练需要 **670 万到 1.294 亿条**模拟器转移数据（表 2、附录 B），远非 Atari-100k 级别的样本效率（附录 F 也明确说明两者并非样本效率对比）。一旦外部智能体打到远超训练规划器覆盖的高分区域，精确率会断崖下跌：《袋鼠》（Kangaroo）在 DIAMOND 下跌至 **13.3%**、DQN 下 **15.7%**；《007》（James Bond）在 PPO 下跌至 **9.8%**（表 1）；附录 E 增测的强策略 C51 在 16 款游戏均值也降到 **76.4%**。在《Bank Heist》中，纯规划器数据在 DQN/PPO 上甚至是 0% 精确，混入 20% 强化学习轨迹后外部精确率才从 **24.1% 跃升至 88.0%**（第 6.3 节）。
+4. **从离散主机内存迈向开放 3D 像素世界仍是未解之题。**雅达利 2600 天然送了你一份干净的 128 字节真值。如何在连续、含噪、没有逐比特真值的开放 3D 视频世界里，无监督地学出一套既完备又能每步再生的离散潜在状态，正如第 7 节坦言，仍是下一阶段真正的核心难题。
+
+## 启发
+
+- **把「视觉渲染」与「世界动力学」彻底解耦。**只要能维护一套紧凑内部状态，就别把生成的像素再喂回动力学模型。即便 Claws 渲染器在 210 万帧《Freeway》里偶发 29 处像素误差，只读渲染架构也保证了这 29 个错像素永远不会反噬物理推演（第 4.2 节）。
+- **用离散判决（或显式收缩测试）取代连续隐状态自回归。**如果你在构建长周期推演模拟器、智能体记忆循环或潜在空间世界模型，不妨直接复刻本文附录 I 的噪声注入法：在每步回喂状态上加微量高斯噪声，验证动力学究竟会把扰动收缩回离散吸引子，还是逐帧放大成漂移。
+- **用「未见策略 + 优化器压测 + 首错归因」取代纯视觉指标验收世界模型。**画面清晰度（FVD/PSNR）掩盖不了物理失真。把没见过的新策略和强化学习优化器直接放进模型里找漏洞，再区分错误究竟源于低覆盖交互（定向补数即可像《Q\*bert》和《Bank Heist》那样立竿见影修复），还是源于状态漏项或单步计算深度不足（如《Battle Zone》）。
+
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.13841 | sha256: c323624fbee724966b3516c0320c7aaa48313e0da7a56c6e5b1666f407eb2f1e | scope: Full arXiv HTML (Sections 1-7, Appendices A-L, Tables 1-8; Figures 1-5 inspected from companion PDF) */}
