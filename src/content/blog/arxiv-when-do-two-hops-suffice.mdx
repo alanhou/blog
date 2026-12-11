@@ -1,0 +1,162 @@
+---
+title:
+  en: "When Do Two Hops Suffice? How Waiting-State Consistency Unlocks 2,048-Hop Reasoning in Looped Transformers"
+  zh: "只学两跳推理，为何能算两千跳"
+description:
+  en: "Trained on at most 2-hop answers alone, a standard full-causal looped Transformer with label-free Waiting-State Consistency extrapolates 1,024× to 99.92% accuracy at 2,048 hops—by stopping unexecuted waiting operations from drifting before their turn arrives."
+  zh: "仅用不超过两跳的答案监督，标准全因果循环 Transformer 搭配无标签的等待态一致性目标（Wait-CS），就能防止未执行操作在排队期间漂移，将推理深度外推 1024 倍，在 2048 跳链条上保持 99.92% 准确率。"
+date: 2026-12-11T20:07:53+08:00
+paperDate: 2026-12-09
+tags: ["arxiv", "ai", "looped-transformers", "compositional-generalization", "reasoning", "mechanistic-interpretability"]
+image: "/arxiv-visuals/arxiv-when-do-two-hops-suffice.png"
+---
+
+:::en
+
+**Paper:** [When Do Two Hops Suffice? Learning Reusable Composition in Looped Transformers](https://arxiv.org/abs/2612.15632) ([HTML](https://arxiv.org/html/2612.15632), [PDF](https://arxiv.org/pdf/2612.15632.pdf))
+**Authors:** Ru Wang, Gouki Minegishi, Yivan Zhang, Qi Cao, Yutaka Matsuo (The University of Tokyo)
+**Categories:** cs.LG, cs.AI
+**Reading scope:** Full original arXiv HTML (Sections 1–7, Tables 1–4, and targeted checks of Appendices B–G; Figures 1–8 inspected directly from the companion PDF).
+
+---
+
+## The Problem
+
+Suppose you teach a model a fixed world of 500 entities and 20 atomic relations—every single 1-hop fact (10,000 triples) plus 80,000 two-hop answers—and **never show it a single answer deeper than 2 hops** (Section 2.1). Now hand it a 2,048-hop chain of those exact same operations.
+
+A weight-shared **looped Transformer** applies the exact same 4-layer causal block repeatedly (`R = d` loops for a `d`-hop chain), so in theory it should execute one hop per loop forever. Yet in practice, a standard cross-entropy looped Transformer hits **100.00%** at depth 2 and instantly crashes to **0.20%** (uniform random guessing = `1/500`) at depth 3 (Table 1). Even chain-of-thought trained on ≤2-hop traces scores **0.00%** from depth 3 onward; deeper supervision (`d ≤ 32`) scores **99.74%** at depth 32 and crashes to **0.25%** at depth 64; RL (`d ≤ 8`) reaches `85.78%` at depth 16 and collapses to **0.15%** at depth 32; and all five ported published loop objectives fail past depth 32! Even five frontier API models given the entire fact table in context (`GPT-6 Sol`, `Claude Opus 5.5`, `Gemini 3.8 Flash`, `DeepSeek-V4.1-Flash`, `Muse Spark 1.3`) degrade sharply on long chains, scoring 0%–25% by depth 2,048 (Section 2.2, Figure 3).
+
+Why does a weight-shared loop that already knows every atomic operation fall off a cliff at hop 3?
+
+## The Explanation
+
+Through surgical causal interventions, the authors uncover a diagnosis that flips the usual story on its head: **the collapse is not missing atomic skill—it is a silent representation-interface failure, especially on operations that haven't even run yet** (Sections 5 and 6.1).
+
+In a sequential chain, every relation token passes through three distinct roles across loops: **wait** (while earlier hops are still computing its predecessor), **execute** (on the single loop when its input arrives at the frontier), and **hold** (retaining its computed entity for later steps). Two sharp probes expose what breaks:
+
+1. **Semantic decodability ≠ continuous composability:** A failing CE-only loop decodes **100.00%** of its intermediate states to the right entity token—yet passing those *continuous* hidden vectors directly into the next loop drops accuracy to **56.56%** (versus `100.00%` with clean entity embeddings; Section 6.1, Appendix G.1).
+2. **Fixing newly written outputs still fails (`0–0.67%` at depth 128):** Applying DiscoLoop-style output realignment after every loop rescues almost nothing on CE-only or Anchor-only models—because **unexecuted waiting relations drift across dozens of preceding loops long before their turn arrives**. On an Anchors-only model (`1.00%` natural accuracy at depth 128), snapping newly written entities recovers **0%**, whereas resetting only the drifting *waiting* relations to their clean input embeddings jumps accuracy straight to **100%** (Section 5, Figure 5)!
+
+![Figure 1 from When Do Two Hops Suffice?: Internal state geometry of a ≤2-hop trained Clean Wait-CS looped Transformer at 60k updates versus 200k updates across depths 2 to 512.](/arxiv-visuals/arxiv-when-do-two-hops-suffice/fig1-state-geometry.png)
+*Figure 1 (original from Wang et al., arXiv:2612.15632): Inside the exact same ≤2-hop-trained looped Transformer on 3-cycle chains, states drift progressively off the target entity manifold at 60k updates (`96.9%` at `d = 2` → `12.5%` at `d = 512`), then lock cleanly onto the target embeddings by 200k updates (`100%` through `d = 512`).*
+
+To stop both waiting drift and write misalignment—**without** adding routing gates, test-time discretization, or a single label deeper than 2 hops—the authors train an ordinary 4-layer full-causal looped Transformer with three ingredients (Section 3.3, Figure 4):
+
+- **Shallow CE + Anchors + Random Prefixes:** Answer labels stop at depth `≤2`. Soft state anchors (`L_anchor`) reuse those same shallow intermediate answers (`v_1, v_2`) as detached embedding targets so newly written entities land back on the input embedding manifold, while prepending `0–128` random entity tokens gives unlabeled positional coverage.
+- **Waiting-State Consistency (`Wait-CS`, completely label-free):** Construct synthetic sequences of length `D` holding a root, randomly sampled entity embeddings up to a frontier `q`, a frontier relation `r_{q+1}`, and waiting relation embeddings `r_{q+2} ... r_D`—requiring **zero** relation lookups or gold intermediate answers. Pass the synthetic sequence through one loop of the shared block `F_θ`, leave root/hold/frontier completely unconstrained, and penalize displacement only on the **waiting positions** (`i &gt; q + 1`) back toward their clean input embeddings `E(r_i)`.
+- **Clean vs. Denoising `Wait-CS`:** **Clean Wait-CS** (`σ = 0`, `D = 32`) enforces clean fixed points (`F_θ(S)_i ≈ S_i`). **Denoising Wait-CS** (`σ ≤ 0.1`, `D = 128`) adds row-level Gaussian noise (`+ε`) to constructed hold and wait states and trains the loop to pull perturbed waiting tokens back to their clean embeddings—creating a **locally contractive basin** around every waiting relation (Figure 4B).
+
+![Figure 4 from When Do Two Hops Suffice?: Self-supervised Waiting-State Consistency (Wait-CS) training diagram comparing Clean Wait-CS point invariance and Denoising Wait-CS local contraction.](/arxiv-visuals/arxiv-when-do-two-hops-suffice/fig4-wait-cs.png)
+*Figure 4 (original from Wang et al., arXiv:2612.15632): (A) Wait-CS synthesizes label-free states with random completed entities and trains the shared block to map unexecuted waiting positions (`i &gt; q+1`) back to their clean embeddings while leaving the executing frontier unconstrained. (B) Adding Gaussian perturbations (`σ ≤ 0.1`) turns point invariance into active local contraction inside the read-tolerance ring (`ρ &lt; 1`).*
+
+## Core Concepts
+
+- **Wait / Execute / Hold Roles:** Rather than adding special tokens or explicit copy gates, Wait-CS teaches a single full-causal block to execute locally via self-plus-predecessor attention (restricting attention to current + previous token preserves `100%` accuracy across all tested depths; Figure 6B) while preserving untouched waiting relations ahead of the frontier.
+- **Role Ablation Minimalism (Table 3 &amp; Table 4):** Constraining only waiting positions (`Clean Wait-CS`) hits **100.00%** at depth 128 (variance `0.00`), whereas `Root + hold` collapses to **0.24%** and `Root` alone hits only **50.11%** (high variance). Both shallow anchors and Wait-CS are required: removing Wait-CS drops depth-128 accuracy to `15.59%`, removing anchors drops it to `0.15%`, and an untied 32-layer control (`227M` parameters, no weight sharing) scores `0.00%` at `d = 3, 4, 8`.
+- **Read-Tolerance Threshold (`ρ_wait, ρ_write &lt; 1`):** Probing checkpoints from 20k to 200k updates (Section 6.2, Figure 8) reveals a clean mechanistic law: generalizing (`Wait-CS`) and failing (`CE-only`) loops have **essentially the same single-step read tolerance**! Deep generalization turns on—similar to delayed grokking—the moment worst-case normalized waiting drift (`ρ_wait`) and entity write error (`ρ_write`) both drop below `1` (at 70k updates, jumping to `~60–61%` depth-128 accuracy, then saturating at `100%` from 140k–200k as margins widen). Waiting preservation stabilizes early (only 20 relations under dense CS), while accurate continuous entity writing across `500 × 20 = 10,000` pairs lags behind and drives the delayed onset.
+- **Active Contraction Under Denoising:** Over training, Denoising Wait-CS drives worst-case `max_t ρ_wait` from **1.05 down to 0.0033** and `max_t ρ_write` from **4.49 down to 0.12** (Figure 8). Even when a waiting relation is deliberately rotated along its worst one-loop error direction at amplitude `λ = 0.8`, Denoising Wait-CS pulls the error distance ratio back to **0.006** within 4 loops, whereas CE-only crosses `1.05` after 16 loops with zero perturbation!
+
+## The Insight
+
+Systematic depth extrapolation in continuous looped Transformers does **not** require deeper training labels, external routing gates, or discrete token re-embedding at inference. **Two hops suffice once the shared block learns a contractive continuous interface that keeps both waiting operations and newly written outputs inside the next loop's read tolerance.**
+
+The empirical payoff is dramatic across both depth and problem families (Section 4, Tables 1–2):
+
+- **1,024× Depth Extrapolation from ≤2-Hop Answers:** In the primary 500-entity, 20-permutation world, **Denoising Wait-CS** reaches **100.00%** accuracy at every tested depth through `d = 1,024` and **99.92%** at **`d = 2,048`** (`Clean Wait-CS` hits `100%` through `1,024` and `99%` at `2,048`), running with frozen weights, full-causal attention, and purely continuous hidden states (Table 1, Figure 3).
+- **Transfers Beyond Bijective Permutations (Table 2):** With the exact same `≤2`-hop answer ceiling, Clean Wait-CS degrades at `d = 128` on **non-bijective 2D grid navigation** (`24×25` with blocked-move self-loops: `35.17%`) and **dynamic in-context key–value tables** (`L = 8` fresh prompt rows: `12.43%`). Switching on **Denoising Wait-CS** closes both gaps completely: **100.00%** at every depth `d = 2 ... 128` across every seed on 2D grid navigation, and **98.53%–99.37%** mean accuracy at `d = 128` on `L = 8, 12, 16` dynamic in-context tables!
+
+## A Critical Reading
+
+This is a remarkably tight scientific study, and Section 7 lays out four real practical boundaries clearly:
+
+1. **Cubic compute cost and externally supplied loop count (`R = d`).** Running one hop per loop with full-causal dense attention costs `O(d²)` per loop and **`O(d³)` total compute** for a depth-`d` chain—and the number of loops `R = d` is handed to the model externally at inference. The network does not learn `O(log d)` parallel pointer doubling or autonomous halting.
+2. **Structured state-role layouts and linear chains only.** Wait-CS requires knowing *which* token positions are waiting operations versus outputs, and shallow anchors softly prescribe a linear chain execution schedule. Generalizing this to branching DAGs, dynamic subgoal trees, or messy natural-language reasoning (where "waiting operations" aren't cleanly aligned to fixed token slots) remains untested.
+3. **Late grokking-like emergence complicates checkpoint selection.** At 60k updates, a Clean Wait-CS model already hits `96.9%` at `d = 2` yet collapses to `12.5%` at `d = 512` (Figure 1); full depth-128 saturation only arrives around `140k–200k` updates (`400k` for `L = 16` in-context tables). Selecting the best generalizing checkpoint purely from shallow validation remains open—the paper's label-free waiting-drift rule (`Δ_127 &gt; 0.9`, Appendix G.5) flags likely collapse rather than guaranteeing an optimal pick.
+4. **API comparison is contextual, not protocol-matched.** As Section 2.2 explicitly notes, the five frontier API models in Figure 3 read atomic facts in context under different compute/token budgets (and Claude Opus 5.5's 5% at `d = 2,048` stems entirely from safety refusals counted as failures—every non-refused reply was right). The real apples-to-apples proof is Table 1's crushing gap over trained CoT, deeper CE, RL, and five ported looped-Transformer baselines.
+
+## What You Can Use
+
+- **Don't just stabilize newly written states—stabilize *waiting* context too.** If you train recurrent-depth Transformers, latent reasoning loops, or continuous chain-of-thought models, output realignment alone won't stop unexecuted prompt/plan tokens from quietly rotting across loops. Adding a cheap, label-free **denoising identity loss** on untouched waiting states around a synthetic frontier builds a contractive basin that prevents multi-loop drift.
+- **Never trust single-step token decodability as proof of multi-step composability.** As Section 6.1 shows, a loop can decode `100%` of intermediate states to the right token yet fail half its next hops (`56.56%`) when fed continuously. Measure **continuous write error and waiting drift normalized by read tolerance (`ρ_wait, ρ_write`)**—or run the authors' cheap label-free waiting-drift check—before trusting a latent loop on long horizons.
+- **Train past shallow saturation if you want deep reuse.** Shallow `d ≤ 2` loss plateaus long before continuous writes tighten inside the `ρ &lt; 1` basin (`~60k` vs. `~140k` updates here). Monitor continuous state displacement over unrolled loops, not just shallow cross-entropy, to tell whether your loop is merely memorizing shallow depths or genuinely entering the contractive compositional regime.
+
+:::
+
+:::zh
+
+**论文：** [When Do Two Hops Suffice? Learning Reusable Composition in Looped Transformers](https://arxiv.org/abs/2612.15632)（[HTML 原文](https://arxiv.org/html/2612.15632)，[PDF 原文](https://arxiv.org/pdf/2612.15632.pdf)）
+**作者：** Ru Wang, Gouki Minegishi, Yivan Zhang, Qi Cao, Yutaka Matsuo（东京大学）
+**分类：** cs.LG、cs.AI
+**阅读范围：** 完整阅读 arXiv 原始 HTML 主体（第 1–7 节、表 1–4）并核查附录 B–G 的关键实验细节，同时直接审阅配套 PDF 中的图 1–8。
+
+---
+
+## 问题
+
+设想我们教模型记住一个由 500 个实体和 20 种原子关系构成的封闭世界——给出全部 10,000 条单跳事实以及 80,000 条两跳答案，但**从头到尾不给它看任何一条超过两跳的标注**（第 2.1 节）。
+然后，在测试时丢给它一条由同样这些原子操作串联起来的 **2,048 跳**长链。
+
+权重共享的**循环 Transformer（Looped Transformer）**每一步都反复调用同一个 4 层因果模块（`d` 跳问题就循环 `R = d` 轮），按理说只要学会了单步执行，就能一跳接一跳算到天荒地老。
+可现实极其残酷：标准交叉熵训练的循环 Transformer 在 2 跳时准确率 **100.00%**，一到 3 跳瞬间暴跌到 **0.20%**（等于 500 选 1 瞎猜；表 1）。
+同样在 ≤2 跳轨迹上训练的思维链（CoT）从第 3 跳起就是 **0.00%**；直接加深度监督（`d ≤ 32`）在 32 跳高达 **99.74%**，一到 64 跳立刻跌回 **0.25%**；强化学习（`d ≤ 8`）撑到 16 跳（`85.78%`）后在 32 跳归零（`0.15%`）；五种已发表的循环训练目标移植过来也在 32 跳之后全军覆没。
+即便把完整事实表直接塞进上下文考五款前沿大模型接口（`GPT-6 Sol`、`Claude Opus 5.5`、`Gemini 3.8 Flash`、`DeepSeek-V4.1-Flash`、`Muse Spark 1.3`），到了 2,048 跳准确率也跌到 `0%–25%`（第 2.2 节、图 3）。
+
+明明每个原子操作都已经学会了，为什么权重共享的循环网络一跨过第 2 跳就悬崖式崩盘？
+
+## 翻译
+
+作者通过一系列因果干预实验，揪出了一个反直觉的真凶：**崩盘不是因为模型没学会原子操作，而是因为循环之间的「表示接口」坏了——尤其是那些还没轮到自己执行的「等待中」操作，早就悄悄漂移坏掉了**（第 5 节、第 6.1 节）。
+
+在一条串行组合链里，每个关系词元在多轮循环中依次扮演三种角色：**等待（wait）**（前面还没算到它）、**执行（execute）**（前驱结果刚到达执行前沿的那一轮）、以及**保持（hold）**（把算出的实体留给后续步骤）。
+两个极锋利的探针撕开了表象：
+
+1. **「解码正确」不等于「连续可组合」：**在 20 万步时，完全无法外推的纯交叉熵循环模型把中间隐状态解码成词元时准确率高达 **100.00%**，可一旦把这些**连续隐向量**直接送进下一轮循环，下一步准确率立刻掉到 **56.56%**（换成干净实体嵌入则是 `100.00%`；第 6.1 节、附录 G.1）。
+2. **光把「刚写出的结果」拉回正轨照样全崩（128 跳仅 `0–0.67%`）：**即便每一轮都像 DiscoLoop 那样把新写出的实体状态投影对齐回嵌入表，纯交叉熵或纯锚点模型在 128 跳上依然几乎全军覆没。原因令人拍案叫绝——**在后面排队的未执行关系，早在轮到它开工之前的几十轮循环里就已经漂移失真了！**在一个仅用浅层锚点训练、128 跳自然准确率仅 `1.00%` 的模型上，只重置新写实体恢复率是 **0%**，而仅仅把漂移的**等待关系**重置回原始输入嵌入，128 跳准确率瞬间飙到 **100%**（第 5 节、图 5）！
+
+![论文图 1：Clean Wait-CS 循环 Transformer 在 6 万步（泛化涌现前）与 20 万步（泛化涌现后）内部隐状态在三环链条上的几何演化](/arxiv-visuals/arxiv-when-do-two-hops-suffice/fig1-state-geometry.png)
+*图 1（取自原论文 Wang et al., arXiv:2612.15632）：同一个仅用 ≤2 跳监督的循环 Transformer，在 6 万步时隐状态随深度不断飘离目标实体流形（`d = 2` 时 `96.9%` → `d = 512` 时 `12.5%`）；到了 20 万步，隐状态被牢牢锁死在目标嵌入环内（直至 `d = 512` 全程 `100%`）。*
+
+为了同时摁住「等待态漂移」与「新写实体偏离」——且**不加**路由门控、**不做**推理期离散化、**不增加**任何超过 2 跳的答案标签——作者给标准 4 层全因果循环 Transformer 配上了三件套（第 3.3 节、图 4）：
+
+- **浅层交叉熵 + 软状态锚点 + 随机前缀：**答案监督严格停在 `≤2` 跳。软锚点（`L_anchor`）把浅层已知的中间实体 `v_1, v_2` 复用为分离梯度的嵌入目标，引导新写结果落回输入嵌入接口；前面随机拼接 `0–128` 个无关实体词元，无标签补齐位置覆盖。
+- **等待态一致性（Wait-CS，完全无标签）：**凭空构造一条长度为 `D` 的合成状态链——前沿 `q` 之前随机塞几个实体嵌入，前沿放一个关系 `r_{q+1}`，前沿之后放一串等待关系 `r_{q+2} ... r_D`，**完全不需要查关系表或计算真值**。让共享循环块 `F_θ` 跑一轮，对根节点、保持区和正在执行的前沿一律**不加约束**，只要求所有**等待位置**（`i &gt; q + 1`）经过一轮循环后仍然精准回到自身干净输入嵌入 `E(r_i)`。
+- **纯净版 vs. 去噪版 `Wait-CS`：**纯净版（`σ = 0, D = 32`）只盯住干净点不动（`F_θ(S)_i ≈ S_i`）；**去噪版（`σ ≤ 0.1, D = 128`）**则往保持位与等待位注入行级高斯噪声 `+ε`，训练循环块把带噪等待态拉回干净嵌入——在每个等待关系周围挖出一个**局部收缩盆（locally contractive basin）**（图 4B）。
+
+![论文图 4：自监督等待态一致性（Wait-CS）训练框架，对比纯净版点不变性与去噪版局部收缩盆机制](/arxiv-visuals/arxiv-when-do-two-hops-suffice/fig4-wait-cs.png)
+*图 4（取自原论文 Wang et al., arXiv:2612.15632）：（A）Wait-CS 构造无需真值标签的合成状态，仅约束前沿之后的等待位（`i &gt; q+1`）回归干净嵌入，放开执行前沿自由计算。（B）加入高斯微扰（`σ ≤ 0.1`）后，目标从单点不变升级为读容限环（`ρ &lt; 1`）内的主动局部收缩。*
+
+## 核心概念
+
+- **等待 / 执行 / 保持三角色：**模型不靠额外词表或拷贝门，而是自发学出局部通信路径——推理时把注意力强行截断为「只看自己和紧邻前驱」，在所有测试深度上依然保持 `100%` 准确率（图 6B），同时稳稳护住前沿之后尚未执行的关系。
+- **角色消融的极简答案（表 3、表 4）：**只约束等待位（`Clean Wait-CS`）在 128 跳就拿到 **100.00%**（方差 `0.00`）；反之去掉等待约束后，`Root + hold` 崩到 **0.24%**，单 `Root` 也仅 **50.11%**。浅层锚点与 Wait-CS 缺一不可：去掉 Wait-CS 跌到 `15.59%`，去掉锚点跌到 `0.15%`，不共享权重的 32 层大对照（2.27 亿参数）在 `d = 3, 4, 8` 更是 **0.00%**。
+- **读容限相变阈值（`ρ_wait, ρ_write &lt; 1`）：**跨 2 万到 20 万训练步做读容限探测（第 6.2 节、图 8）揭露了一条极优雅的机理规律：能外推的 `Wait-CS` 和完全失败的纯 `CE` 模型，**单步读容限几乎一模一样**！深度组合泛化之所以像「顿悟（grokking）」一样姗姗来迟，并不是读取器变宽容了，而是因为**等待漂移比率 `ρ_wait` 和前沿写入误差比率 `ρ_write` 必须双双跌破 1**：等待位因仅 20 种关系且有密集自监督而率先稳住，但跨越 `500 × 20 = 10,000` 对实体—关系的精确连续写入拖了后腿；直到 7 万步双双跨过 `ρ &lt; 1` 门槛，128 跳准确率才启动爬升（`~60%–61%`），并在 14 万—20 万步留出足够安全余量后锁死 `100%`。
+- **去噪带来的主动纠错收缩：**整个训练过程中，去噪 Wait-CS 把最坏等待漂移 `max_t ρ_wait` 从 **1.05 压到 0.0033**、前沿写入误差 `max_t ρ_write` 从 **4.49 压到 0.12**（图 8）。即便在 20 万步时故意沿最坏单步误差方向把等待关系旋转 `λ = 0.8`，去噪版也能在 4 轮循环内把误差距离比拉回 **0.006**；而纯 CE 模型不加任何扰动，16 轮后就自己飘过 `1.05`！
+
+## 洞见
+
+连续隐状态循环 Transformer 想实现超长深度组合外推，**既不需要更深的标签监督，也不需要外挂路由门或推理期硬离散化**。
+**只要共享循环块学出一个具收缩性的连续接口，把「排队等待的操作」和「刚写出的结果」同时稳稳压在下一轮读容限以内，两跳监督就足以撑起上千跳推理。**
+
+实测成绩在深度与跨问题泛化两条线上都极为耀眼（第 4 节、表 1–2）：
+
+- **仅凭 ≤2 跳答案外推 1,024 倍：**在 500 实体、20 置换主世界里，**Denoising Wait-CS** 在 `d = 2` 到 `d = 1,024` 全部深度拿到 **100.00%**，在 **`d = 2,048` 跳达到 99.92%**（`Clean Wait-CS` 至 `1,024` 跳 `100%`、`2,048` 跳 `99%`），全程冻结权重、全因果注意力、纯连续隐状态（表 1、图 3）。
+- **跳出双射置换，泛化到导航与动态上下文查表（表 2）：**同样卡死 ≤2 跳答案上限，在**非双射 2D 网格导航**（`24×25` 含撞墙自环）与**动态上下文键值查表**（提示词里临时给 `L` 行新表）上，纯净版 `Wait-CS` 在 128 跳大幅掉点（分别为 `35.17%` 和 `12.43%`）；换成**去噪版 `Wait-CS`** 后两个缺口一举抹平——2D 网格导航在所有随机种子从 `d = 2` 到 `128` 全部 **100.00%**，动态上下文查表（`L = 8, 12, 16`）在 128 跳达到 **98.53%–99.37%**！
+
+## 博导审稿
+
+这篇东京大学的工作机理干净、证据扎实，而第 7 节坦诚写出的四条局限同样值得划重点：
+
+1. **计算复杂度高达立方级，且循环轮数 `R = d` 由外部指定。**单跳一轮的全因果稠密注意力每轮耗时 `O(d²)`，跑完 `d` 跳总计算量是 **`O(d³)`**；模型既没学会 `O(log d)` 并行指针倍增，也不会自己决定何时停机。
+2. **依赖人为划定的角色布局，且目前局限于线性链条。**Wait-CS 需要事先标明哪些位置是等待位、哪里写输出，浅层锚点也软性指定了从左到右的线性执行顺序。在分支 DAG、树状子目标或开放自然语言推理里，「等待中的操作」并不对应整齐的固定词元槽位，这套配方能否迁移尚待检验。
+3. **延迟顿悟让浅层验证选模变得棘手。**6 万步时模型在 2 跳上已经 `96.9%`，但在 512 跳仍惨跌至 `12.5%`（图 1），直到 14 万—20 万步（`L = 16` 动态查表需 40 万步）才彻底收敛。如何仅凭浅层验证集挑出最佳外推检查点仍是开放难题（附录 G.5 的无标签漂移规则 `Δ_127 &gt; 0.9` 只能预警崩盘，还不足以做精细选模）。
+4. **前沿 API 对比只是可靠性参照，并非同协议对决。**第 2.2 节明言，图 3 里的五款 API 模型是在上下文中查表且算力预算不等（其中 `Claude Opus 5.5` 在 2,048 跳掉到 `5%` 完全是因为安全拒答被记错，凡未拒答的题全对）。真正硬核的同台证明在表 1——全面碾压同预算训练的 CoT、深度 CE、RL 及五种已发表循环目标。
+
+## 启发
+
+- **训练潜在循环推理模型时，别只对齐「刚写出的状态」，更要保护「排队等待的上下文」。**在循环深度 Transformer 或连续思维链里，单靠输出重对齐救不了已经悄悄变质的未执行计划词元；在未执行等待态上加一个零标签的**去噪恒等自监督损失**，就能以极低代价构筑防漂移收缩盆。
+- **不要把「中间态能解码对词元」当成「能连续多跳组合」的证据。**第 6.1 节证明 `100%` 线性/词元可读的隐状态直接喂给下一步仍会跌到 `56.56%`。上线长程循环架构前，务必实测相对读容限的归一化漂移与写入误差（`ρ_wait, ρ_write`），或用无标签的多轮等待态漂移检测先做体检。
+- **追求深度组合复用时，不要在浅层损失收敛时过早停训。**浅层 `≤2` 跳准确率早在 6 万步就见顶，但连续写入真正缩进 `ρ &lt; 1` 安全区要等到 14 万步之后。监控展开多轮后的连续状态位移而非仅仅盯住浅层交叉熵，才能判断模型究竟是在死记浅层，还是真正迈入了可组合的收缩流域。
+
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.15632 | sha256: 0ab5eb7cccf822ccf8b8bae91075059683b407246b1db60ee029e9b8ede48f6c | scope: Full arXiv HTML (Sections 1-7, Tables 1-4, targeted Appendices B-G; Figures 1-8 inspected from companion PDF) */}
