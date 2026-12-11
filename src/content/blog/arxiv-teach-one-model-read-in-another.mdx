@@ -1,0 +1,167 @@
+---
+title:
+  en: "Teach One Model, Read It in Another: Moving Fine-Tuned Facts Between LLMs Without Training"
+  zh: "教会一个模型，跨模型直接读出"
+description:
+  en: "Training a LoRA verifier on a single True/False verdict token still writes an early-layer per-entity vector at the person's name across 7 LLMs—and a linear map fitted on unrelated names transfers those taught facts into untrained models from other developers with 16–25% top-1 recall."
+  zh: "仅用单个真假判决词元微调 LoRA 判别器，仍会在 7 个开源大模型的早期层人名位置写入实体向量；用无关人名拟合线性映射后，无需训练即可把这些事实跨规模、跨厂商搬进陌生模型，实现 16%–25% 的 32 选 1 召回。"
+date: 2026-12-11T14:06:49+08:00
+paperDate: 2026-12-09
+tags: ["arxiv", "ai", "mechanistic-interpretability", "lora", "knowledge-transfer", "representations"]
+image: "/arxiv-visuals/arxiv-teach-one-model-read-in-another.png"
+---
+
+:::en
+
+**Paper:** [Teach One Model, Read It in Another: Moving Fine-Tuned Facts Between LLMs Without Training](https://arxiv.org/abs/2612.15723) ([HTML](https://arxiv.org/html/2612.15723), [PDF](https://arxiv.org/pdf/2612.15723.pdf))
+**Author:** Benjamín Schindler (Independent Researcher)
+**Categories:** cs.LG
+**Reading scope:** Full original arXiv HTML (Sections 1–8 and Appendices A–D, Tables 1–14; Figures 1–5 inspected directly from the companion PDF).
+
+---
+
+## The Problem
+
+Reward models, safety guards, and outcome verifiers are trained to do only one thing: read a statement and emit a single verdict token (`True` or `False`). No training gradient ever asks them to generate or repeat the sentence they just judged.
+
+Imagine fine-tuning a rank-64 LoRA adapter on a frozen LLM to judge statements about 64 completely invented people—sentences like *"Statement: Yadhira Grangeiro spent a childhood in Casablanca. True or false?"*—with cross-entropy loss applied **only** to that final `True` or `False` token (Section 2, Figure 1). Does verdict-only training still secretly store *"Yadhira → Casablanca"* inside the adapter? If so, *where* does it write that fact, *what geometric form* does the write take, can you delete it cleanly—and most intriguingly, can you **extract the learned fact from one model and plug it straight into an untrained LLM from another developer**?
+
+## The Explanation
+
+The author tackles this through a disciplined suite of pre-registered experiments across **seven open models from five developers** (`MiniCPM5-2B`, `Qwen3.5-2B/4B/9B`, `gemma-4-E2B`, `granite-4.1-3b`, and `Olmo-3-7B-Instruct`)—completed in 38.5 GPU-hours on two RTX 3090 cards (Section 2, Table 5, Table 6).
+
+Each synthetic world contains 64 invented people with three attributes (birth city, university major, employer; 192 facts total), each drawn from a pool of 32 real one-word values. Training batches mix 16 invented-person statements with 16 known facts from PopQA (needed to stabilize verdict learning; Section 6), and every run is paired against a **scrambled-label control** where True/False labels are shuffled within each attribute.
+
+To read what the verdict adapter secretly wrote, the author uses **dynamic weight grafting** (Section 2, Figure 1): during inference on a closed-book question with a forced reply start (*"In which city was Yadhira Grangeiro born? … Yadhira Grangeiro has roots in"*), the LoRA adapter is switched **ON only at the person's name tokens** while the frozen base model runs untouched everywhere else. The primary metric—**first of 32**—measures how often the base model ranks the taught value #1 out of the 32 pool candidates (chance `3.1%`).
+
+![Figure 1 from Teach One Model, Read It in Another: Three-stage overview covering single-token verdict LoRA training, dynamic weight grafting at name tokens, and cross-model linear ridge-map transfer.](/arxiv-visuals/arxiv-teach-one-model-read-in-another/fig1-overview.png)
+*Figure 1 (original from Schindler, arXiv:2612.15723): (1) A rank-64 LoRA adapter trains with loss on a single `True`/`False` token. (2) Switching the adapter on only at the person's name tokens exposes a per-person early-layer residual vector `d_src = h_fit - h_bare`. (3) A linear ridge map `A` fitted solely on bare states of ~3,000 unrelated names moves `c · A · d_src` into an untrained receiver model.*
+
+Three discoveries unfold step by step:
+
+1. **Verdict training writes the value right onto the name—and nowhere else (Section 3, Table 1, Figure 2):** Across all seven models (30 verdict fits), switching the adapter on **only at the name** makes the frozen base model rank the taught value first of 32 for **15–37% of facts** (vs. **3–9%** for scrambled fits and **1.0–3.6%** bare model; 28 of 30 fits clear the pre-registered +10 pp bar). Switching the adapter on *everywhere except the name* yields zero gain (at most `+1.6` pp). Crucially, it stores the **`True` label, not objective truth**: a shifted-truth adapter that labels one fixed false value `True` and the true value `False` stores the false value at **31%** (almost matching **34%** for true values) while pushing the true value down to **1%**; meanwhile, denying all 31 false values without ever showing the true one stores nothing (`3%`).
+2. **The write is an early-layer vector—but neither necessary nor a lookup table (Section 4, Figures 3–4, Table 2):** On `Qwen3.5-4B` (32 layers) and `2B` (24 layers), almost the entire write lands in the **first 4–6 layers** (layers 6+ contribute almost nothing, whereas ordinary next-token value-loss adapters keep writing up to the top layer). Extracting each person's residual difference vector `d_src` at the end of the first third and adding it to the *bare* model (with no adapter at all!) recovers **79–107%** of the early adapter's gain. Yet two experiments shatter the naive "editable lookup table" picture:
+   - **A second silent solution:** Confining the LoRA adapter to **late layers (`10–31`)** on `Qwen3.5-4B` takes twice as many steps (`1,632`), then judges held-out statements just as accurately (`98.3–99.0%`) while leaving **nothing readable at the name** (`-1.0` to `+1.6` pp; Table 2).
+   - **Key deletion hides rather than erases:** Deleting four people's name keys in layers `0–9` via closed-form rank-one projection (zero gradients) silences the judge (`65–79%` down to `4–8%`) and name recall (`0–6%`) while leaving the other 60 people untouched (`1.018×` accuracy). Yet running just **20 training steps on ONE fact** per deleted person causes their **other two untouched facts** to snap back from **6% to 52% (`+46.1` pp)**—nearly triple the recovery after gradient-ascent unlearning (`+15.9` pp), while never-taught people gain `0.0` pp (Figure 4).
+3. **The vectors teleport across sizes and developers without training (Section 5, Tables 3–4, Figure 5):** Fit a linear ridge map `A` between two models' *bare* early residual states using ~3,000 completely **unrelated** names (zero facts about the 64 invented people). Map a person's vector from the trained sender (`c · A · d_src`, scale `c = 4`) and add it at that person's name tokens in an **untrained** receiver:
+   - **Across `Qwen3.5` sizes (`2B→4B`, `2B→9B`, `4B→2B`):** Untrained receivers rank the taught value first of 32 for **16–25% of facts** (vs. at most `7.4%` for controls; swap tests confirm moving Person A's vector onto Person B's prompt makes the receiver produce Person A's value at ~20%).
+   - **Across different developers &amp; tokenizers (`Qwen3.5-2B` → `Olmo-3-7B-Instruct` &amp; `granite-4.1-3b`):** Reducing the sender's name tokens to a single vector and mapping it across tokenizers still yields **16–23%** first-of-32 recall (vs. ≤9.9% controls; `granite` meets its pre-registered criterion, `Olmo` partly meets; `gemma-4-E2B` failed the positive control and is cleanly excluded as invalid).
+
+![Figure 5 from Teach One Model, Read It in Another: Cross-size Qwen3.5 vector transfers showing swap-test specificity and a flat 16–25% recall ceiling band across all five transfer directions.](/arxiv-visuals/arxiv-teach-one-model-read-in-another/fig5-transfer.png)
+*Figure 5 (original from Schindler, arXiv:2612.15723): (a) Moving `Qwen3.5-2B` verdict vectors into an untrained `4B` model clears every control (`17.6–19.7%` vs. ≤6.8%) and passes swap tests (`20.3–20.9%`). (b) Across all five transfers, receiver recall stays flat inside a `16–25%` band even when value-loss senders read `42–49%` inside themselves.*
+
+## Core Concepts
+
+- **Dynamic Weight Grafting:** Selectively activating a fine-tuned LoRA adapter only at specific token positions and layers while keeping the base model frozen everywhere else—isolating *where* a factual edit enters the residual stream without retraining (Section 2).
+- **The Pretrained-Pointer Conjecture:** Why does verdict training work strongly for **known single-token values** (`15–21` pp), drop to `6–7` pp for multi-token known words, collapse to near zero (`0–6` pp) for **made-up values** (even though value-loss fits learn made-up two-word values at `35–38%`; Table 13), store values of a *type* rather than specific relations (two-city test: the name yields the birth city `88%` when birth is asked, but the work city only `16%` when work is asked; Section 6), and cross between different developers via a linear map on bare names? The author proposes a unified explanation (Section 8): gradient descent hijacks the base model's pretrained early-layer entity-recall pathway, writing a **pointer** to value representations the base model *already knows*. Because pretraining aligns entity/concept subspaces across models, a simple linear map (or even a matched-size rotation; Appendix B.6) lets an untrained receiver follow the pointer.
+- **Shared Value Codes + Per-Person Components:** Rebuilding each person's vector solely from leave-one-out per-value codes fitted on *other* people recovers roughly half to most of the own-vector verdict gain (`0.46–0.88` in `Qwen3.5`, `0.41–1.32` in `granite`; Table 12), showing the write mixes shared concept directions with entity-specific structure.
+- **The ~20% Transfer Ceiling:** Across 144 tested transfer recipes on `2B→4B` (3× more alignment names, two layers, last-token-only, scales up to 16), receiver recall stays pinned around **16–25%**—even when value-loss senders write twice as strongly (`42–49%`) inside the sender (Section 5, Figure 5b).
+
+## The Insight
+
+Even when an LLM adapter is supervised **solely by a binary `True`/`False` judgment**, gradient descent takes a shortcut through the base model's pretrained entity-recall circuit—writing an early-layer pointer vector right at the entity's name that is both **readable by the frozen base model** and **linearly portable into untrained models from completely different developers**.
+
+At the same time, this mechanism is neither magic nor a clean database:
+- The same loss admits a **silent late-layer solution** that judges accurately while leaving nothing readable at the name (Table 2).
+- **Rank-one key deletion** silences the surface interface (`65–79%` → `4–8%`) while leaving a hidden backup that 20 steps on a single fact revive (`+46.1` pp on untouched facts; Figure 4).
+- **Plainly querying the deployed `Qwen3.5-4B` judge** yields **0.0%** value extraction (100% of replies start with `True`/`False`), even though grafting the exact same adapter at the name elicits the value in 17% of free replies—showing a sharp gap between behavioral output and internal weight storage (Section 6).
+
+## A Critical Reading
+
+Few papers are as refreshingly strict about their own limits—the author pre-registered every experiment, withdrew an earlier confounded word-count claim (Appendix D), and flagged invalid tests explicitly. Readers should keep five real boundaries front and center:
+
+1. **Narrow transfer margins &amp; an unexplained ~20% ceiling.** Within `Qwen3.5`, the three verdict transfers pass pre-registered criteria only when two worlds are pooled (only 1 of 6 single-world tests passes alone), value-loss transfers meet criteria only in part, every transfer picked the maximum allowed scale (`c = 4`, because the ridge map preserves only ~54% of the difference norm), and cross-developer transfer to `gemma-4-E2B` failed its positive control (Tables 3–4, Appendix B.6). Whether the bottleneck is linear map mismatch or receiver decoding remains unsolved.
+2. **Closed synthetic template worlds, not real-world verifiers.** Every experiment uses 64 invented people, 192 templated facts, closed 32-value pools, and 17 passes per statement—plus a mandatory PopQA known-fact half in each batch (without known facts, `Qwen3.5-2B/4B` and `MiniCPM5-2B` failed to learn in 816 steps; Table 14). Whether natural-language reward models or safety guards trained on diverse, single-pass preference data exhibit the same early-layer name write is untested.
+3. **Forced-start off-distribution readout overstates free generation.** The headline `15–37%` and `16–25%` numbers rely on ranking 32 candidates at a forced reply prefix; unforced free-reply gains are much smaller (`0–8.3` pp on five of seven models, `13–18` pp on `Qwen3.5-4B/9B`; `2–10` pp under cross-model transfer).
+4. **Depth experiments center on one architecture family (`Qwen3.5`).** While the base grafting effect holds across seven models from five developers, layer sweeps, late-layer confinement, key deletion, value familiarity, two-city relations, and all but one transfer sender (`Qwen3.5-2B`) ran inside `Qwen3.5` (which uniquely mixes 24 gated-delta recurrent layers with 8 attention layers; Appendix B.3).
+5. **Security &amp; unlearning takeaways cut both ways.** Zero leakage under plain questions is *not* a privacy guarantee (no adversarial or activation-based extraction attacks were run, and the author's one relearning attack failed its own validity check; Section 4.2), while the key-deletion recovery (`6% → 52%` in 20 steps) underscores how easily surgical weight edits can leave latent knowledge intact.
+
+## What You Can Use
+
+- **Don't equate "binary classifier / reward model" with "zero fact memorization."** Even single-token `True`/`False` supervision writes entity-bound pointers into early layers—and if you want to audit whether a verifier stores entity facts, test **token-localized weight grafting** at entity spans rather than only prompting the full deployed judge (which often refuses to say anything except `True`/`False`).
+- **Audit unlearning and model editing with *cross-fact relearning*, not just immediate suppression.** Figure 4 gives a brutal diagnostic test: deleting a key dropped accuracy from `77%` to `6%` cleanly, yet 20 gradient steps on *one* fact restored the *other two* untouched facts (`+46.1` pp). Any real unlearning benchmark should test whether light fine-tuning on one associated item resurrects the rest.
+- **Keep cross-model representation transfer grounded in linear baselines + positive controls.** If you explore zero-training skill or fact transfer between models of different sizes or vendors, fit a simple ridge map (or Procrustes rotation) on *unrelated* entity bare states first, enforce a known-fact swap positive control (catching broken alignments like `gemma-4-E2B` before overclaiming), and test whether scaling `c` compensates for norm shrinkage.
+
+:::
+
+:::zh
+
+**论文：** [Teach One Model, Read It in Another: Moving Fine-Tuned Facts Between LLMs Without Training](https://arxiv.org/abs/2612.15723)（[HTML 原文](https://arxiv.org/html/2612.15723)，[PDF 原文](https://arxiv.org/pdf/2612.15723.pdf)）
+**作者：** Benjamín Schindler（独立研究者）
+**分类：** cs.LG
+**阅读范围：** 完整阅读 arXiv 原始 HTML 全文（第 1–8 节及附录 A–D、表 1–14，并直接核查配套 PDF 中的图 1–5）。
+
+---
+
+## 问题
+
+奖励模型、安全护栏与结果判别器只干一件事：读一段陈述，吐出一个 `True` 或 `False` 判决词元。
+整个训练过程里，没有任何梯度要求它们复述或生成自己评判的句子内容。
+
+设想我们在冻结的大模型上微调一个秩为 64 的 LoRA 适配器，专门判断关于 64 个完全虚构人物的陈述——例如「*陈述：Yadhira Grangeiro 童年生活在卡萨布兰卡。对还是错？*」——交叉熵损失**只打在最后一个 `True`/`False` 词元上**（第 2 节、图 1）。
+这种纯判决训练，到底会不会偷偷把「Yadhira → 卡萨布兰卡」写进权重里？
+如果会，它写在哪一层、长什么形状、删得掉吗？
+更进一步：**能不能把一个模型学到的事实抽出来，不做任何训练，直接塞进另一家厂商的陌生模型里让它读出来？**
+
+## 翻译
+
+作者在两张 RTX 3090 显卡上花费 38.5 GPU 小时，对**来自 5 家厂商的 7 个开源模型**（`MiniCPM5-2B`、`Qwen3.5-2B/4B/9B`、`gemma-4-E2B`、`granite-4.1-3b`、`Olmo-3-7B-Instruct`）做了一整套**预注册实验**（第 2 节、表 5–6）。
+
+每个合成世界包含 64 个虚构人物、每人 3 条属性（出生地、大学专业、雇主，共 192 条事实），取值均来自 32 个真实单词候选池。
+每个训练批次混入 16 条虚构陈述与 16 条底座已知的 PopQA 事实（用于稳住判决学习；第 6 节），每组实验都配有一组在属性内打乱真假标签的**乱序对照（scrambled fit）**。
+
+为了探测适配器究竟偷偷写了什么，作者使用**动态权重嫁接（dynamic weight grafting）**（第 2 节、图 1）：在闭卷提问并强制补全前缀（*「Yadhira Grangeiro 出生在哪座城市？……Yadhira Grangeiro 的故乡是」*）时，**只在人名对应的词元位置打开 LoRA 适配器**，其余所有位置全部由冻结的原始底座模型计算。
+核心指标「32 选 1 首位率（first of 32）」衡量底座模型把被教属性排在 32 个候选第一名的比例（随机基线 `3.1%`）。
+
+![论文图 1：三阶段总览——单判决词元 LoRA 训练、人名位置动态权重嫁接与实体向量读取、以及基于无关人名线性映射的跨模型免训练迁移](/arxiv-visuals/arxiv-teach-one-model-read-in-another/fig1-overview.png)
+*图 1（取自原论文 Schindler, arXiv:2612.15723）：（1）仅在单个 `True`/`False` 判决词元上训练秩 64 LoRA。（2）仅在人名位置开启适配器，测出每人在早期层的残差变化向量 `d_src = h_fit - h_bare`。（3）用约 3,000 个无关人名的裸状态拟合线性岭回归映射 `A`，将 `c · A · d_src` 直接注入未训练的新模型。*
+
+实验层层剥出三个惊人发现：
+
+1. **纯判决训练把属性值写进了「人名」里，而且只写在人名里（第 3 节、表 1、图 2）：**在全部 7 个模型（30 次判决微调）中，仅在人名词元开启适配器，就能让冻结底座在 **15%–37%** 的事实上把被教值排到 32 个候选首位（乱序对照仅 **3%–9%**，裸模型 **1.0%–3.6%**；30 组中有 28 组跨过预注册的 +10 个百分点门槛）。反过来，在人名之外的**所有其他位置**开启适配器，增益几乎为零（最高仅 `+1.6` 个百分点）。更关键的是，它存的是**「被标为 True 的标签」，而不是客观真相**：在「移位真相」对照里，把一个固定假值标成 `True`、真值标成 `False`，模型把假值存到了 **31%**（几乎追平正常训练的 **34%**），真值则跌到 **1%**；如果只否定全部 31 个错值、从不展示真值，模型什么也没存下（`3%`），说明「排除法」不会触发写入。
+2. **写入内容是早期层的一个实体向量，但它既非必需，也不是干净的查表行（第 4 节、图 3–4、表 2）：**在 `Qwen3.5-4B`（32 层）与 `2B`（24 层）上，写入几乎全部集中在**前 4–6 层**（从第 6 层往后几乎无新增，而普通词元预测微调会一路写到顶层）。把前三分之一层末尾的每人残差差值向量 `d_src` 抽出来，扔掉整个 LoRA 适配器、直接加到裸模型人名上，就能复现早期适配器 **79%–107%** 的增益。然而另外两个实验彻底打破了「可编辑查表」的幻想：
+   - **存在第二条静默解法：**把 LoRA 强行限制在 `Qwen3.5-4B` 的**后半层（10–31 层）**，只需双倍训练步数（1,632 步），它判断留出句子的准确率依然高达 `98.3%–99.0%`，但在人名位置却**什么都读不出来**（`-1.0` 到 `+1.6` 个百分点；表 2）。
+   - **删键只能闭嘴，不能抹除事实：**用无梯度的闭式秩一投影（ROME 风格）删掉 4 个目标人物在 0–9 层的人名键，判别器对他们的 32 选 1 准确率瞬间从 `65%–79%` 跌到 `4%–8%`，人名召回归零（`0%–6%`），其余 60 人毫发无伤（`1.018×`）。可只要在这 4 个人身上**拿 1 条事实重新训练区区 20 步**，他们另外 **2 条完全没碰过的事实**就从 **6% 暴涨回 52%（`+46.1` 个百分点）**——几乎是梯度上升遗忘后恢复幅度（`+15.9` 个百分点）的三倍，而从未教过的人增益为 `0.0`（图 4）。
+3. **这些实体向量无需训练就能跨尺寸、跨厂商迁移（第 5 节、表 3–4、图 5）：**仅用约 3,000 个完全**无关**人名在两个裸模型早期的残差状态，拟合一个线性岭回归矩阵 `A`，把源模型微调出的每人向量 `c · A · d_src`（缩放 `c = 4`）直接加到**从未训练过的接收模型**人名位置上：
+   - **跨 `Qwen3.5` 尺寸（`2B→4B`、`2B→9B`、`4B→2B`）：**未训练接收模型在 **16%–25%** 的事实上把被教值排到 32 选 1 第一位（对照最高 `7.4%`；互换测试证实把甲的向量贴到乙的提问上，接收模型会说出甲的属性，比例约 20%）。
+   - **跨厂商、跨分词器（`Qwen3.5-2B` → `Olmo-3-7B-Instruct` 与 `granite-4.1-3b`）：**把源模型人名多词元压成单个向量再映射到不同分词器的接收模型，依然实现 **16%–23%** 的首位召回（对照 ≤9.9%；`granite` 达到预注册标准，`Olmo` 部分达标；`gemma-4-E2B` 未通过已知事实阳性对照，被诚实标为无效测试）。
+
+![论文图 5：Qwen3.5 跨尺寸免训练实体向量迁移结果与互换检验，以及全部五组迁移停留在 16%–25% 平台带的现象](/arxiv-visuals/arxiv-teach-one-model-read-in-another/fig5-transfer.png)
+*图 5（取自原论文 Schindler, arXiv:2612.15723）：（a）将 `Qwen3.5-2B` 判决向量迁入未训练的 `4B`，显著超越所有对照（`17.6%–19.7%` 对 ≤6.8%），且互换检验精准指向对应人物（`20.3%–20.9%`）。（b）全部五组迁移的接收端均停留在 `16%–25%` 平台带，即便普通词元损失发送端在自身内部读出高达 `42%–49%`。*
+
+## 核心概念
+
+- **动态权重嫁接（Dynamic Weight Grafting）：**推理时仅在指定词元（如人名）和指定层开启微调适配器，其余位置全部跑冻结底座，从而无须重训即可定位知识写入残差流的确切入口（第 2 节）。
+- **预训练指针猜想（Pretrained-Pointer Conjecture）：**为什么判决写入只对**底座已熟知的单词元值**很强（`15–21` 个百分点），多词元已知词掉到 `6–7` 个百分点，**虚构新值**几乎归零（`0–6` 个百分点，尽管常规词元预测微调能学到 `35%–38%`；表 13）；为什么人名存的是「某类型的值」而非关系（双城市实验：同时教出生地和工作地后，问工作地时人名只偏好工作地 `16%`，问出生地偏好出生地 `88%`；第 6 节）；又为什么无关人名拟合的线性映射能把它搬进别家模型？作者提出一个统一解释（第 8 节）：梯度下降顺着底座原有的早期实体召回通路走了捷径，在人名处写下一个**指向底座已有值表示的指针**。因为不同厂商的预训练模型形成了几何上大致对齐的实体空间，线性映射（甚至同尺度正交旋转；附录 B.6）就能让陌生接收模型顺着指针找回对应值。
+- **共享值编码 + 个体成分：**用留一法从*其他人*身上拟合每个 `(属性, 值)` 的共享编码再拼回某人的向量，能复现判决向量的半数乃至大部增益（`Qwen3.5` 上 `0.46–0.88`，`granite` 上 `0.41–1.32`；表 12），说明写入向量混合了跨人共享的概念方向与个体特征。
+- **约五分之一的迁移天花板：**在 `2B→4B` 上穷举 144 种配方（3 倍对齐人名、双层注入、仅末词元、放大倍率至 16），接收端召回依然卡在 **16%–25%** 一带，即便发送端自己能读出 `42%–49%`（第 5 节、图 5b）。
+
+## 洞见
+
+哪怕只靠一个二元 `True`/`False` 判决词元监督微调，梯度下降也会借道预训练模型现成的实体召回电路，在早期层的人名位置刻下一枚**指针向量**——它既能被冻结底座直接读出，又能靠一张无关人名拟合的线性映射，免训练搬进跨尺寸甚至跨厂商的陌生大模型里。
+
+与此同时，这套机制既不是魔法，也不是干净的键值数据库：
+- 同一损失函数存在**静默后层解**，判得一样准却在人名处不留痕迹（表 2）。
+- **秩一删键**只能关掉表面读取接口（`65%–79%` 跌至 `4%–8%`），底层仍留有备份，在单条事实上补训 20 步就能把另外两条未碰事实复活回 `52%`（图 4）。
+- **直接向完整部署的 `Qwen3.5-4B` 判别器普通发问**，它吐出真值的比例是 **0.0%**（100% 回复都以 `True`/`False` 开头），尽管把同一个适配器只嫁接在人名上时自由生成就有 17% 能说出答案——说明「模型表面不说」与「权重内部没存」之间存在巨大鸿沟（第 6 节）。
+
+## 博导审稿
+
+这篇独立研究在科学规范上堪称典范——所有实验预先提交成功标准、主动撤回早期混淆了词数与熟悉度的旧结论（附录 D）、明确标出无效实验。
+读者在引用结论时必须看清五条硬边界：
+
+1. **跨模型迁移只是勉强过线，且 20% 天花板成因未明。**在 `Qwen3.5` 族内，三组判决迁移仅在合并两个世界时才通过预注册门槛（6 次单世界读数里只有 1 次单独过线），词元损失迁移仅部分过线，每次迁移都被迫选到允许的最大缩放 `c = 4`（岭回归只保留了约 54% 差值范数），且跨厂商迁往 `gemma-4-E2B` 时阳性对照失败（表 3–4、附录 B.6）。卡住 20% 上限的究竟是线性映射损失还是接收端解码能力，仍是开放问题。
+2. **封闭合成模板世界，尚未验证真实自然语言判别器。**全部实验基于 64 个虚构人物、192 条模板事实、32 词封闭候选池与 17 轮重复遍历，且每批必须混入已知 PopQA 事实（去掉已知事实后，`Qwen3.5-2B/4B` 与 `MiniCPM5-2B` 在 816 步内全部学不出来；表 14）。单遍自然文本偏好数据训出的真实奖励模型或安全护栏是否同样把事实写在早期实体名上，尚无定论。
+3. **强制前缀 32 选 1 读数高于自由生成。**核心 `15%–37%` 与 `16%–25%` 是在强制补全前缀上做 32 选 1 排序得出的；不给前缀让模型自由生成 16 词元时，7 个模型里有 5 个增益仅 `0–8.3` 个百分点（`Qwen3.5-4B/9B` 为 `13–18` 个百分点，跨模型迁移自由生成增益 `2–10` 个百分点）。
+4. **机理深挖主要集中在 `Qwen3.5` 单一家族。**尽管主现象在 5 厂商 7 模型上复现，但逐层扫描、后层隔离、删键复活、熟悉度、双城市与几乎全部发送端实验均跑在 `Qwen3.5` 上（该架构特有 24 层门控循环层 + 8 层注意力层的混合设计；附录 B.3）。
+5. **安全与遗忘结论不能过度外推。**普通发问 0% 泄露绝不等于隐私安全保证（未测对抗提示与激活提取，且作者做的单次重学攻击自身未通过有效性检验；第 4.2 节）；反过来，删键后 20 步复燃（`6% → 52%`）则狠狠敲响了外科手术式模型编辑「假遗忘」的警钟。
+
+## 启发
+
+- **别把「只输出真假的判别器/奖励模型」当成不会记事实的黑盒。**单判决词元微调照样会把实体指针写进早期层；若要审计判别器是否偷偷记住了敏感实体属性，单靠直接对话套话远远不够，需要用**实体位置动态嫁接**探测内部残差写入。
+- **用「关联事实重学测试」验收模型遗忘与编辑。**图 4 给出了极其锋利的验收模板：删键后准确率立刻从 `77%` 掉到 `6%`，看似删得干干净净，可拿单条事实微调 20 步就把另外两条未碰事实救回 `+46.1` 个百分点。任何严肃的遗忘评估都该加入这种关联重学复燃检验。
+- **做跨模型表示迁移时，先立「线性映射 + 阳性对照」基线。**如果想探索跨尺寸或跨厂商的免训练能力/知识搬运，先用无关实体的裸激活拟合简单岭回归或正交旋转，并强制设置「已知实体互换」阳性对照（像本文及时拦下 `gemma-4-E2B` 那样），同时检查映射后的范数缩水与缩放因子 `c`。
+
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.15723 | sha256: da6662cc2ac9b70017f7649a79ecc4fc5e1a7961173cf72d56013abc8cd71ff0 | scope: Full arXiv HTML (Sections 1-8, Appendices A-D, Tables 1-14; Figures 1-5 inspected from companion PDF) */}
