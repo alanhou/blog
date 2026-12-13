@@ -1,0 +1,281 @@
+---
+title:
+  en: "LENS: Catching AI-Generated Videos by the Hidden Smoothness Left After Motion Is Removed"
+  zh: "去掉运动后，生成视频太顺滑"
+description:
+  en: "LENS discounts bulk object motion and measures how the sorted distribution of local patch-neighborhood warps shifts between consecutive frames. Across 4 benchmarks and 37 generators, it reaches 87.3% average AUC without training, while weakening on chunked autoregressive and very short low-fps generators."
+  zh: "LENS 先剥离画面整体位移，再把相邻帧的局部邻域形变残差排序，用分布漂移量识别 AI 生成视频。在 4 个基准 37 个生成器上免训练达到 87.3% 平均 AUC，但在分块自回归和极短低帧率模型上信号变弱。"
+date: 2026-12-13T08:10:00+08:00
+paperDate: 2026-12-09
+tags: ["arxiv", "ai", "cs.cv", "computer-vision", "video-generation", "deepfake-detection"]
+image: "/arxiv-visuals/arxiv-lens-hidden-smoothness-ai-video.png"
+---
+
+:::en
+**Paper**: [2612.15883](https://arxiv.org/abs/2612.15883) — LENS: Too Much of Hidden “Smoothness” in AI-Generated Videos
+**Authors**: Jianchong Chen, Debottam Dutta, Xinzhuo Li, Yongwei Wang, Yaqi Xie, Romit Roy Choudhury
+**Categories**: cs.CV
+**Reading scope**: Full arXiv HTML version (`https://arxiv.org/html/2612.15883`, Sections 1–5 and Appendices A–G, no excerpting) plus visual inspection of Figures 1–4 rendered from the companion PDF.
+
+## The Problem
+
+Suppose you are handed a two-second clip of a bird flying across a cloudy sky and asked a simple question: did a camera record this, or did a video generator such as Sora, Kling, or Wan2.1 synthesize it?
+
+You cannot rely on a supervised detector trained on last year's generators because detection accuracy drops sharply whenever an unseen model architecture arrives (Section 1).
+To avoid endless retraining, recent work turned to training-free detectors that extract a single summary vector for each frame from a pretrained vision model and measure how that vector moves over time—methods such as D3, STALL, and Over-Coherence (Sections 1 and 2.2).
+But those global frame summaries run into two walls at once.
+First, collapsing an entire frame into one vector averages away tiny local structural changes happening inside just a few image patches.
+Second, as prior analysis by Michels et al. (cited in Sections 1 and 2.2) showed, detectors built on global temporal differences often latch onto a dataset shortcut: generated clips simply tend to contain less overall camera and object motion than real clips.
+Once a video generator learns to move the bird smoothly from left to right at realistic speed, a motion-driven detector loses its footing.
+
+Jianchong Chen and colleagues propose flipping the target.
+Instead of tracking how much the bird moves across the screen, they ask what happens when you deliberately strip out that coarse motion and watch how the local geometric relationships around the bird—its head, beak, wings, tail, and nearby clouds—warp from one frame transition to the next.
+
+## The Explanation
+
+The authors introduce **LENS** (Local Evolution of Neighborhood Structures), a training-free video detector built on a two-layer motion-discounting pipeline (Section 3, Figure 1, Algorithm 1).
+Its central empirical finding is counterintuitive: even after real and AI-generated clips are matched for optical-flow motion, the way local warping is distributed across a frame changes far more smoothly from one step to the next in AI-generated videos than in real camera footage.
+
+![Overview of the four-stage LENS pipeline from frozen patch features to sorted temporal distributional drift](/arxiv-visuals/arxiv-lens-hidden-smoothness-ai-video/fig1-lens-overview.png)
+
+### Step 1: Turn every patch into a map of its neighbors
+
+Take the first two seconds of the bird clip sampled at 8 frames per second (16 frames resized to 224 by 224 pixels) and pass each frame independently through a frozen self-supervised image encoder, DINOv3 ViT-L/16 (Section 4, Implementation Details).
+Instead of pooling the frame into one vector, LENS keeps all 196 patch embeddings on the 14 by 14 grid and normalizes each vector to unit length (Algorithm 1).
+
+Next, LENS does not track a patch's raw feature vector directly.
+For each patch, it looks at the surrounding 3 by 3 neighborhood—excluding the center patch itself so self-similarity does not dominate—computes cosine similarity with those neighbors, divides by a sharpness temperature of 0.1, and applies softmax (Section 3.2, Equation 2).
+In our bird example, a patch on the bird's wing is no longer described as "feathers"; it is described as a small probability distribution over its eight immediate neighbors ("very similar to the adjacent wing patch, moderately similar to the body patch, dissimilar to the sky above").
+
+### Step 2: Discount bulk movement to isolate local warping
+
+Now step from frame t to frame t + 1.
+Because the bird flew rightward, the wing patch is no longer sitting at the exact same grid coordinates.
+If you compared the same pixel coordinate across frames, you would measure movement rather than structural warping.
+So LENS searches a 5 by 5 window around that location in frame t + 1, computes the symmetric Jensen-Shannon divergence between the old local affinity distribution and every candidate patch's local affinity distribution inside the window, and keeps only the **minimum** divergence (Section 3.2, Equations 3–4).
+
+That minimum value—the per-patch **residual**—answers a precise question: even after letting the wing slide to its best-matching nearby spot, how much did the internal relationship between the wing and its neighbors actually warp?
+Visualizing these residuals on motion-matched clips from a real camera, Gen-3, Sora, and Luma reveals two things at once (Section 3.2, Figure 2).
+First, residuals spike only in a sparse handful of patches per frame, explaining why global frame averaging washes them out.
+Second, looking at a single frame's residual heatmap alone does not cleanly separate real from fake—both show similar sparse hotspots.
+
+### Step 3: Sort the residuals to strip out the rest of motion
+
+This is the mathematical hinge of the paper (Section 3.3, Appendix A).
+Suppose you want to measure how the entire frame's residual pattern changes from transition t to transition t + 1.
+The obvious formula compares each grid coordinate against the same coordinate one step later and averages the absolute differences—call that the unsorted difference.
+The catch is that when the bird (or a moving car, as in Section 3.3) shifts from patch p1 to patch p2 without changing shape at all, its high residual simply slides from p1 to p2.
+Comparing fixed coordinates mistakes that harmless rearrangement for real change.
+
+LENS avoids that trap by **sorting** all 196 residuals in transition t from smallest to largest, sorting all 196 residuals in transition t + 1 from smallest to largest, and averaging the absolute difference between matching ranks (Section 3.3, Equation 6).
+In one dimension, that average rank-by-rank difference equals the exact **Wasserstein-1 distance** between the two frames' empirical residual distributions (Appendix A.1, Lemma 1).
+Better yet, the authors prove in Appendix A.2 that the unsorted coordinate-wise difference always splits cleanly into two non-negative pieces: the sorted distributional drift plus a non-negative reshuffle term caused purely by residuals trading spatial positions.
+If a rigid car moves across the frame with identical local warping, the sorted drift is exactly zero while the unsorted difference stays positive.
+
+![Spearman correlation with optical-flow motion for sorted drift W_t versus discarded reshuffle term R_t](/arxiv-visuals/arxiv-lens-hidden-smoothness-ai-video/fig3-motion-decoupling.png)
+
+To verify this outside toy examples, the authors measure dense optical flow with SEA-RAFT across real videos and five generators (Sora, CausVid, Vidu, Pika, Jimeng) and compute Spearman rank correlation against both the sorted drift and the discarded reshuffle term (Section 3.3, Figure 3, Appendix C).
+In every single setting—across videos, across transitions, and within each video—the reshuffle term tracks optical flow much more strongly than sorted drift does.
+Within individual videos, sorted drift barely moves with speed at all (correlation between -0.025 on Sora and 0.177 on Jimeng, and 0.149 on Real), while the discarded reshuffle term sits between 0.320 and 0.399 within video and climbs as high as 0.802 across Pika videos (Figure 3).
+
+### Step 4: Average the drift—and watch real and fake split apart
+
+Finally, LENS averages this sorted drift across all consecutive transition pairs in the clip to produce one scalar score (Section 3.4, Equation 9).
+Lower scores mean the sorted residual distribution barely budges from transition to transition—excessive hidden smoothness—and signal an AI-generated video.
+On motion-matched clips (Figure 4) and across all 40,597 generated videos and 8,391 real videos in the full evaluation (Appendix F, Figure 6), real footage stays noticeably choppier along this hidden dimension: the median real video scores 7.18 (in units of one-thousandth), while the 37 generator subsets have medians ranging from 0.79 to 5.32.
+For 36 of the 37 generators, the entire generator median sits below the 25th percentile of real videos; overall, 96.3% of generated clips score below the real median, and 94.1% of real clips score above the generated median (Appendix F).
+
+### What the benchmarks establish—and the revealing exception
+
+The authors test LENS without any training or threshold calibration across four benchmarks spanning 37 generator subsets, always pairing each generator with an equal number of real videos (Section 4, Tables 1–2): AIGVDBench closed-source (~20k fake clips), GenVideo (~8.6k fake clips), EvalCrafter (~7k fake clips paired with MSR-VTT), and VideoPhy-2 (~6.8k fake clips paired with MSR-VTT).
+
+Across all four benchmarks, LENS achieves a macro average of **87.3% AUC** and **83.8% AP**—scoring 85.8% AUC on AIGVDBench, 90.7% on EvalCrafter, 88.6% on GenVideo, and 84.3% on VideoPhy-2 (Table 1).
+That beats the strongest training-free video baselines by a wide margin: D3-cos averages 74.5% AUC (+12.8 percentage points, a 17.2% relative improvement), STALL averages 73.3% AUC and 72.4% AP (+11.4 AP points, a 15.7% relative improvement), Over-Coherence averages 63.1% AUC, and frame-averaged image detectors (RIGID, ZED, HFI, AEROBLADE) land between 33.2% and 60.3% AUC.
+
+Ablation runs on up to 500 fake clips per generator confirm where the gain actually comes from (Section 4.2, Table 3):
+- Keeping the same local residuals but removing the sorting step (using unsorted coordinate differences instead of sorted Wasserstein-1 drift) drops average AUC by 9.9 points, from 87.5% down to 77.6%.
+- Averaging raw residuals directly without measuring their temporal distributional shift drops AUC by 15.9 points, to 71.6%.
+- Swapping frozen encoders shows all three self-supervised models—DINOv3 (87.5%), V-JEPA 2.1 (84.5%), and DINOv2-reg (83.0%)—outperform language-supervised encoders such as X-CLIP (81.5%), CLIP (81.0%), and SigLIP2 (80.1%) (Table 4).
+- Common frame degradations—70% center crop, Gaussian blur (sigma = 1), and Gaussian noise up to sigma = 5/255—reduce average AUC by at most 1.3 points and AP by at most 0.6 points (Table 5).
+
+Just as informative are the three places where LENS does **not** finish first in per-generator results (Section 4.1, Table 2):
+- **CausVid** on AIGVDBench (75.9% AUC for LENS vs. 85.9% for RIGID and 80.5% for STALL): CausVid is an autoregressive block-causal model that generates videos chunk by chunk, introducing flicker across chunk boundaries that makes its residual drift look choppier, closer to real footage.
+- **HotShot** on EvalCrafter and GenVideo (85.2% and 86.0% AUC vs. ZED's 87.6% and 86.9%): built on SDXL, HotShot produces tiny ~8-frame clips, leaving only about 7 transitions to measure temporal drift.
+- Base **LaVie** on EvalCrafter (85.1% AUC vs. STALL's 87.3%): LaVie's base stage generates only 16 low-frame-rate keyframes before a separate interpolation stage; once temporal interpolation is applied (**LaVie-Interp.**), LENS regains first place at 89.1% AUC.
+
+That pattern sharpens the mechanism: the hidden smoothness LENS catches is strongest in generators that denoise or flow-match many frames jointly, and weakens when a generator stitches short chunks or coarse keyframes together.
+
+## Core Concepts
+
+### Local Affinity Descriptor (Without Self-Affinity)
+Instead of asking what a patch looks like in isolation, LENS encodes how strongly a patch agrees with each of its 8 spatial neighbors via a temperature-scaled softmax over cosine similarities (Section 3.2, Equation 2).
+In the bird clip, this captures local texture-and-boundary geometry rather than absolute color or semantic class.
+Crucially, excluding the center patch itself matters: because normalized vectors always have self-similarity equal to 1, keeping the center patch steals a large fixed chunk of softmax probability mass while adding zero relational information, costing 0.7 to 0.9 AUC points across every grid setting tested (Appendix D, Table 9).
+
+### Motion-Discounted Patch Residual
+Before comparing consecutive frames, LENS lets each patch's neighborhood distribution search a 5 by 5 window in the next frame and take the smallest Jensen-Shannon divergence (Section 3.2, Equations 3–4).
+For the flying bird, bulk translation moves the wing to a neighboring grid cell without inflating the residual; only genuine deformation of local relationships survives.
+Turning off this spatial search (shrinking the window to 1 by 1) drops average AUC from 87.5% to 85.7%, with almost the entire penalty landing on action-heavy VideoPhy-2 (85.0% down to 80.7%, Appendix D, Table 8).
+
+### Sorted Distributional Drift (Wasserstein-1 Decomposition)
+Sorting all 196 patch residuals in each transition before taking mean absolute differences turns a coordinate-bound difference into an exact one-dimensional optimal-transport distance (Section 3.3, Appendix A).
+Returning to the flying bird or moving car, sorting discards pure spatial permutation of where warping occurs and isolates whether the overall statistical budget of local warping shifts abruptly (real world) or glides smoothly (joint video generation).
+Removing this single design choice costs nearly 10 AUC points (Table 3).
+
+## The Insight
+
+Even when modern video generators match real camera footage in macroscopic speed and single-frame realism, joint multi-frame denoising leaves a measurable statistical signature: the frame-wide distribution of motion-discounted local deformations evolves too smoothly across consecutive transitions.
+Discounting motion twice—first via local best-neighbor matching, then via rank-sorting the frame's residuals—separates that generative regularity from the motion-magnitude shortcuts that fooled earlier training-free detectors.
+The condition on this finding is equally clear: it holds strongly across dense diffusion and flow-matching video generators evaluated on multi-second clips around 8 fps, and weakens when generation is broken into autoregressive chunks or very few keyframes.
+
+## A Critical Reading
+
+The paper isolates a genuinely important blind spot in training-free video forensics—motion-magnitude shortcuts—and backs its core mathematical trick with clean decomposition analysis (Appendix A.2, Figure 3) and broad evaluation across 37 generator subsets.
+Several grounded caveats remain from the supplied text:
+
+- **Mechanism remains a hypothesis, not a theorem.** The authors explicitly acknowledge (Abstract, Section 3.4, Section 5) that they do not yet have a formal theoretical explanation for why jointly generated videos exhibit smoother residual drift; their suggestion that generative models underestimate independent object dynamics (a tree leaf moving independently of a nearby person) is explicitly framed as speculation.
+- **Real-video domain shift still affects separation.** When the authors swap MSR-VTT for Kinetics-400 as the real-video reference while holding generated videos fixed (Section 4.2, Table 6), LENS's AUC drops from 90.5% to 85.2% on EvalCrafter and from 85.0% to 73.2% on VideoPhy-2 (average 87.8% down to 79.2%). LENS still beats D3 and Over-Coherence on both real sets, and only STALL surpasses it on Kinetics-400 (86.4%) because STALL calibrates on VATEX (a Kinetics-600 subset); still, the 11.8-point VideoPhy-2 drop shows that real-footage characteristics—camera jitter, resolution, bitrate, scene composition—noticeably shift the real baseline.
+- **Real-world transcoding and adaptive attacks are untested.** Table 5 verifies cropping, Gaussian blur, and additive Gaussian noise, but does not test lossy H.264/H.265 re-encoding, social-media downscaling, frame-rate conversion, or adversarial post-processing (such as injecting slight synthetic temporal jitter to raise sorted drift).
+- **Autoregressive video generators pose a structural challenge.** As newer video models increasingly adopt causal/chunked autoregressive or hybrid architectures (like CausVid, where LENS fell to 75.9% AUC), chunk-boundary flicker directly counteracts the smoothness cue LENS relies on.
+
+## What You Can Use
+
+If you are building or auditing a video-authenticity screening pipeline—or trying to diagnose why an existing training-free detector misfires on slow real footage or fast AI footage—three concrete practices carry over directly from these findings:
+
+1. **Test any video detector for motion leakage before trusting benchmark AUC.** Compute optical flow on your validation set and check within-video and across-video correlation with your detector's score (mirroring Figure 3). If your score mostly tracks motion magnitude, real tripod shots and fast-moving AI clips will break it in production.
+2. **Use LENS as a fast, zero-training first-pass filter for diffusion and flow-matching clips—with clear operating guardrails.** Sample at least 2 seconds at 8 fps (Figure 5 shows accuracy rises with clip length and peaks at 8 fps) and use a self-supervised dense encoder such as DINOv3 rather than CLIP. Do not rely on LENS alone for sub-second GIFs, low-fps keyframe outputs, or block-causal autoregressive generators; pair it with a frame-level or chunk-boundary detector where those models matter.
+3. **Calibrate real-video baselines to your actual traffic domain.** Because real-footage distributions shift LENS scores between MSR-VTT and Kinetics-400 (Table 6), benchmark thresholds on authentic user uploads from your own platform rather than reusing a single public real-video cutoff.
+:::
+
+:::zh
+**论文**: [2612.15883](https://arxiv.org/abs/2612.15883) — LENS: Too Much of Hidden “Smoothness” in AI-Generated Videos
+**作者**: Jianchong Chen, Debottam Dutta, Xinzhuo Li, Yongwei Wang, Yaqi Xie, Romit Roy Choudhury
+**分类**: cs.CV
+**阅读范围**: 完整阅读 arXiv HTML 原文（`https://arxiv.org/html/2612.15883`，包含正文第 1–5 节与附录 A–G，未做截断），并结合配套 PDF 渲染核对了图 1 至图 4。
+
+## 问题
+
+假设有人发来一段两秒钟的视频：一只飞鸟正掠过带云的天空。
+你要在不依赖任何水印、也不知道生成模型的前提下回答一个问题——这是相机实拍的，还是 Sora、Kling 或 Wan2.1 生成的？
+
+传统有监督检测器往往在训练集见过哪些模型，就只认识哪些模型，一旦换上新发布的生成器，准确率便大幅滑坡（第 1 节）。
+为了摆脱反复收集数据、反复重训的循环，近年不少工作转向免训练检测器，例如 D3、STALL 和 Over-Coherence：用现成的视觉模型把每一帧压成一个全局特征向量，再观察这个向量随时间怎样跳动（第 1 节与第 2.2 节）。
+但这种整帧压扁的做法很快撞上两堵墙。
+第一，整帧平均会把只发生在少数局部区域的细微结构变化直接抹平。
+第二，正如前人 Michels 等人指出的那样（第 1 节与第 2.2 节引用），依赖全局帧间差异的免训练检测器，常常其实在偷吃数据集捷径——很多 AI 生成视频本来就动得比实拍视频少。
+只要新一代视频模型学会让这只鸟以逼真的速度从左飞到右，靠“整体动得多不多”来判真假的检测器就会失灵。
+
+Jianchong Chen 等人换了一个切入点：既然模型已经学会了大尺度的宏观位移，那就主动把宏观运动剥离掉，转而去盯这只鸟周围的局部几何关系——鸟头、鸟喙、翅膀、尾羽和邻近云团之间的相对形变——在连续帧之间是怎么演化的。
+
+## 翻译
+
+作者提出了免训练视频检测器 **LENS**（局部邻域结构演化，Local Evolution of Neighborhood Structures），核心是一个把宏观运动连续剥离两次的流水线（第 3 节、图 1、算法 1）。
+文章给出的核心经验发现颇为反直觉：即使把实拍视频和 AI 生成视频的光流运动强度拉齐，去掉整体位移之后，AI 视频里“局部形变在整帧中的分布”从这一帧过渡到下一帧时依然过于顺滑，而真实拍摄的画面在这条隐蔽维度上反而充满肉眼难以察觉的起伏。
+
+![LENS 四阶段检测流程总览：从冻结块特征到排序后的时间分布漂移](/arxiv-visuals/arxiv-lens-hidden-smoothness-ai-video/fig1-lens-overview.png)
+
+### 第一步：不看单个图像块像什么，只看它和邻居的关系
+
+先从这段飞鸟视频里取前 2 秒，按每秒 8 帧采样得到 16 帧，缩放到 224 乘 224 像素，逐帧送入冻结的自监督视觉编码器 DINOv3 ViT-L/16（第 4 节实现细节）。
+LENS 不把整帧池化成一个向量，而是保留 14 乘 14 网格上的全部 196 个图像块特征，并把每个向量做单位归一化（算法 1）。
+
+接下来，LENS 并不直接比较某一块本身的特征向量，而是为每个图像块看它周围 3 乘 3 邻域里的邻居（排除中心块自身），算中心块与周围 8 个邻居的余弦相似度，除以温度系数 0.1 后做 softmax 归一化，得到一个小型的离散概率分布（第 3.2 节公式 2）。
+回到飞鸟的例子：落在翅膀上的那一块，不再被描述成“羽毛纹理”，而是被描述成一张“邻里关系画像”——和紧挨着的另一块翅膀极像、和鸟身中等相似、和上方的天空截然不同。
+
+### 第二步：允许对象平移，只抓真正的局部形变
+
+从第 t 帧走到第 t + 1 帧时，鸟往前飞了一截，翅膀早已不在原来的网格坐标上。
+如果死板地拿同一坐标去比，量出来的还是整体位移。
+LENS 的做法是在第 t + 1 帧里，围绕原坐标画一个 5 乘 5 的局部搜索窗，把原图像块的邻里关系分布和窗口里每一个候选块的邻里关系分布逐一计算对称的 Jensen-Shannon 散度，然后只取**最小值**（第 3.2 节公式 3–4）。
+
+这个最小散度就是该图像块的**残差**，它回答的是一个极干净的问题：哪怕允许这块翅膀顺着运动滑到附近最匹配的新位置，它和周围邻居的内部结构关系到底还是拧巴了多少？
+作者在图 2 里对比了光流运动量几乎完全一致的一段实拍视频和三段生成视频（Gen-3、Sora、Luma）。
+热力图立刻暴露出两件事：第一，每一帧的残差高度集中在极少数图像块上，这正好解释了为什么整帧求平均的旧方法会把它们淹没；第二，单看某一帧的残差强弱本身，实拍和生成看起来差不多，光靠局部残差还分不出真假。
+
+### 第三步：把整帧残差从小到大排序，再剥离第二层运动
+
+这是全文最见巧劲的数学转折（第 3.3 节、附录 A）。
+想刻画整帧残差从“第 t 次帧间过渡”到“第 t + 1 次帧间过渡”变了多少，最直觉的办法是按网格坐标一一对应相减求平均——记作未排序差异。
+但只要画面里的鸟或汽车从位置 p1 平移到 p2，就算形状丝毫未变，高残差亮点也会跟着从 p1 换到 p2，按固定坐标相减就会把这种纯位置挪动当成剧烈变化。
+
+LENS 把第 t 次过渡的 196 个残差从小到大排成一列，把第 t + 1 次过渡的 196 个残差也从小到大排成一列，再对相同名次逐项求绝对差并取平均（第 3.3 节公式 6）。
+在一维空间里，这个排序后的逐项平均差恰好就是两次过渡残差分布之间精确的 **Wasserstein-1 距离**（附录 A.1 引理 1）。
+更关键的是，作者在附录 A.2 证明：未排序的逐坐标差异恒等于“排序后的分布漂移”加上一个非负的“空间重排项”。
+换句话说，一辆刚体汽车从左开到右、局部形变不变时，排序漂移严格为零，而被丢弃的重排项吸走了全部由位移带来的虚假变化。
+
+![排序漂移量与被剥离的重排项同光流运动强度的斯皮尔曼相关性对比](/arxiv-visuals/arxiv-lens-hidden-smoothness-ai-video/fig3-motion-decoupling.png)
+
+作者用 SEA-RAFT 光流在真实视频和 5 个生成器（Sora、CausVid、Vidu、Pika、Jimeng）上做了实测验证（第 3.3 节、图 3、附录 C）。
+无论按视频均值跨视频相关、把所有过渡拼在一起相关，还是在单条视频内部随时间相关，被剥离的重排项都比排序漂移更紧地跟着光流运动走。
+在单条视频内部，排序漂移与运动强度的斯皮尔曼相关系数几乎贴近零（从 Sora 的 -0.025 到 Jimeng 的 0.177，实拍为 0.149），而重排项则在 0.320 到 0.399 之间，跨视频时在 Pika 上更飙到 0.802（图 3）。
+
+### 第四步：把漂移量沿时间平均，真实与生成的鸿沟浮现
+
+最后，LENS 把整段视频里所有相邻过渡对的排序漂移取平均，得到唯一的视频得分（第 3.4 节公式 9）。
+分数越低，说明局部形变的整体分布从一步到下一步滑得越平稳，也就越可能是 AI 生成。
+在运动强度对齐的对比曲线里（图 4），实拍视频的蓝线明显高出一截且起伏更大；放眼全部 40,597 条生成视频和 8,391 条真实视频（附录 F 图 6），真实视频的中位得分是 7.18（以千分之一为单位），而 37 个生成子集的中位数落在 0.79 到 5.32 之间。
+在 37 个生成器里有 36 个的中位数直接压在真实视频 25 分位线下方；整体来看，96.3% 的生成视频低于真实中位数，94.1% 的真实视频高于生成中位数（附录 F）。
+
+### 实验结果与最有信息量的反例
+
+作者在 4 个基准共 37 个生成子集上进行了全程免训练评测，每个生成子集都配以等量真实视频保持 1:1 平衡（第 4 节、表 1–2）：AIGVDBench 闭源子集（约 2 万条生成视频）、GenVideo（约 8,600 条）、EvalCrafter（约 7,000 条，配 MSR-VTT 真实视频）和 VideoPhy-2（约 6,800 条，配 MSR-VTT 真实视频）。
+
+综合 4 个基准，LENS 取得了 **87.3% 宏平均 AUC** 和 **83.8% AP**——在 AIGVDBench、EvalCrafter、GenVideo、VideoPhy-2 上的 AUC 分别为 85.8%、90.7%、88.6% 和 84.3%（表 1）。
+相比此前最强的免训练视频检测基线，LENS 在 AUC 上高出 D3-cos 整整 12.8 个百分点（74.5% 升至 87.3%，相对提升 17.2%），在 AP 上高出 STALL 11.4 个百分点（72.4% 升至 83.8%，相对提升 15.7%），远超 Over-Coherence（63.1% AUC）以及逐帧平均的图像检测器 RIGID、ZED、HFI 和 AEROBLADE（33.2% 至 60.3% AUC）。
+
+在每个生成器最多抽 500 条生成视频的消融实验里，关键设计的贡献一清二楚（第 4.2 节、表 3–5）：
+- 保留同样的局部残差，只去掉“排序”改回按坐标相减，平均 AUC 从 87.5% 直降 9.9 个百分点到 77.6%。
+- 直接对局部残差求整帧均值、不看分布随时间的漂移，平均 AUC 更暴跌 15.9 个百分点到 71.6%。
+- 替换 6 个冻结编码器后，3 个自监督编码器——DINOv3（87.5%）、V-JEPA 2.1（84.5%）、DINOv2-reg（83.0%）——全部胜过带语言监督的 X-CLIP（81.5%）、CLIP（81.0%）和 SigLIP2（80.1%）（表 4）。
+- 面对 70% 中心裁剪、sigma 为 1 的高斯模糊以及高达 5/255 的高斯噪声，LENS 的平均 AUC 最多只掉 1.3 个点，AP 最多只掉 0.6 个点（表 5）。
+
+同样值得细看的是 LENS 在单模型榜单里**没有拿第一**的三类反例（第 4.1 节、表 2）：
+- **CausVid**（AIGVDBench 上 LENS 75.9% AUC，低于 RIGID 的 85.9% 和 STALL 的 80.5%）：CausVid 是块因果自回归扩散模型，一段一段接力生成视频，块与块之间的时间闪烁打断了分布的顺滑感，让它显得更像实拍。
+- **HotShot**（EvalCrafter 85.2%、GenVideo 86.0%，略低于 ZED 的 87.6% 和 86.9%）：基于 SDXL 只生成约 8 帧的短动图，整段只剩大约 7 次帧间过渡，样本太短不足以稳定估出分布漂移。
+- 未插帧的 **LaVie** 基础版（EvalCrafter 85.1%，略低于 STALL 的 87.3%）：其底层只产出 16 个低帧率关键帧，帧间跨度大导致残差分布同样显得粗糙；但一旦经过时间插帧变成 **LaVie-Interp.**，LENS 立刻以 89.1% 重回第一。
+
+这组反例反而把机理勾勒得更清楚：LENS 抓到的过度顺滑并不是所有生成范式的无条件通病，而是对多帧联合去噪或联合流匹配的密集时空生成过程最为敏感。
+
+## 核心概念
+
+### 去中心化的局部亲和度描述子
+LENS 不记录图像块本身“像什么物体”，而是把中心块与周围 8 个空间邻居的余弦相似度做温度缩放 softmax，得到一张局部关系概率表（第 3.2 节公式 2）。
+在飞鸟画面里，它刻画的是局部纹理与边界的相对拓扑。
+去掉中心块本身是个不可省略的设计选择：归一化向量的自相似度恒等于 1，如果把中心块留在 softmax 里，它会白白占走一大块几乎固定不变的概率权重，稀释邻居差异——在表 9 的全部 8 组窗口组合里，去掉中心块都稳定带来 0.7 到 0.9 个 AUC 点的提升（附录 D）。
+
+### 扣除位移的局部形变残差
+跨帧比较时，LENS 允许第 t 帧的邻里关系表在第 t + 1 帧周围 5 乘 5 窗口内寻找最接近的匹配，再以最小 Jensen-Shannon 散度作为残差（第 3.2 节公式 3–4）。
+鸟飞过去时，只要翅膀在邻近网格里找到了相似的邻里结构，整体平移就不会抬高残差，只有真正的局部关系扭曲才会留下来。
+如果把搜索窗缩成 1 乘 1（关闭位移补偿），平均 AUC 从 87.5% 掉到 85.7%，且降幅几乎全部落在动作更剧烈的 VideoPhy-2 上（85.0% 降到 80.7%，附录 D 表 8）。
+
+### 排序残差分布漂移（一维 Wasserstein-1 分解）
+把两步过渡各自的 196 个局部残差排序后再算逐项平均绝对差，等价于计算两个经验分布之间的一维最优传输距离（第 3.3 节、附录 A）。
+回到飞鸟或行驶中的汽车，排序把“形变发生在屏幕哪个角落”这类空间洗牌项剥离出去，只拷问“整帧局部形变的统计预算有没有在下一刻发生突兀跳变”。
+单是这一步设计，就贡献了将近 10 个百分点的 AUC 差距（表 3）。
+
+## 洞见
+
+即使现代视频生成模型在宏观运动速度和单帧观感上已经逼近实拍，联合多帧生成过程仍会留下一种隐蔽的统计指纹：剥离宏观位移后，整帧局部形变的有序分布随时间变化得过于平顺。
+用“局部最邻近匹配 + 整帧残差排序”两道工序把运动剥干净，才能把这种生成规律与旧检测器依赖的“画面动得少”捷径真正分开。
+这条判断也有明确边界：它对 8 fps 左右、时长足够且采用多帧联合去噪或流匹配的生成器非常有效，但在分块自回归、极短动图或低帧率关键帧生成上会明显减弱。
+
+## 博导审稿
+
+这篇工作抓住了免训练视频鉴伪里一个真实的痛点——全局特征容易偷吃运动量捷径——并用干净的排序分解证明和 37 个生成子集的大规模实验把核心方法立住了。
+结合原文信息，仍有几项需要冷静看待的局限与未知：
+
+- **成因解释仍停留在猜想阶段。** 作者在摘要、第 3.4 节与第 5 节均坦承，目前还没有形式化的理论证明能解释为何不同架构的联合生成器都会呈现更低的残差分布漂移；文中“模型低估了现实世界中不同物体（如树叶与行人）运动的独立性，导致一处突变时另一处被迫平滑补偿”的看法，属于有启发但尚未证实的推测。
+- **真实视频域偏移对分离度影响不小。** 在第 4.2 节表 6 中，把真实视频对照组从 MSR-VTT 换成 Kinetics-400（生成视频不变）后，LENS 在 EvalCrafter 上从 90.5% 降到 85.2%，在 VideoPhy-2 上更是从 85.0% 掉到 73.2%（平均从 87.8% 降到 79.2%）。虽然此时 LENS 依然领先 D3 与 Over-Coherence，且 STALL 之所以在 Kinetics-400 上反超（86.4%）是因为它恰好用来自 Kinetics-600 的 VATEX 做了校准，但这 11.8 个点的落差足以说明：真实视频本身的拍摄抖动、分辨率和场景分布，会实质影响判别边界。
+- **真实平台的压缩转码与对抗后处理尚未验证。** 表 5 检验了裁剪、高斯模糊和高斯噪声，但没有测试 H.264/H.265 二次重编码、短视频平台抽帧转码，以及针对性对抗手段（例如在生成视频里注入轻微的局部时间抖动来抬高排序漂移）。
+- **因果自回归视频模型构成结构性挑战。** 随着视频生成越来越多转向分块因果或流式自回归架构（正如 CausVid 已把 LENS 拉到 75.9% AUC），块边界闪烁会天然稀释 LENS 依赖的顺滑信号。
+
+## 启发
+
+如果你正在搭建视频真实性初筛系统，或者排查线上免训练检测器为什么总把静止实拍误判成 AI、把高速 AI 放过去，有三条可以直接落地的做法：
+
+1. **先把“运动泄漏体检”加入检测器验收。** 参考图 3 的做法，用光流估算验证集每条视频的运动强度，分别计算检测分数在跨视频和视频内部与光流的相关系数；如果分数主要在跟着画面快慢走，上线后一定会在三脚架实拍和大动作生成视频上翻车。
+2. **把 LENS 当作扩散与流匹配视频的零训练初筛器，但明确划清适用围栏。** 优先截取至少 2 秒、按 8 fps 采样（图 5 显示时长越长越稳，8 fps 为峰值），编码器选用 DINOv3 这类自监督密集特征模型而非 CLIP；对于不足 1 秒的动图、低帧率关键帧视频或分块自回归生成器，不要单靠 LENS 拍板，需与单帧特征或块边界异常检测互补。
+3. **用自家业务线的真实视频重新标定阈值。** 鉴于真实视频来源从 MSR-VTT 换到 Kinetics-400 就会显著改变分离度（表 6），部署时务必采集本平台真实用户上传视频的分布来定告警线，不要直接套用公开学术数据集的截断值。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.15883 (SHA-256: e60ab9ea691051490e2ebfef5416f43e6640314e67b754bc527aee78ec670626), complete Sections 1-5 and Appendices A-G; Figures 1-4 visually inspected from https://arxiv.org/pdf/2612.15883 (SHA-256: 22ae2caa183c6bcc0da14d65c2d8c942bcf73694aba6063afa520d3b47701650). */}
