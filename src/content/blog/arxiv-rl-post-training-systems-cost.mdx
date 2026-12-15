@@ -1,0 +1,223 @@
+---
+title:
+  en: "Beyond the Reward Curve: Why Request Idle, GPU Utilization, and Single-Size Fits Mislead RL Post-Training Budgets"
+  zh: "看懂奖励曲线，算错强化学习账"
+description:
+  en: "Across 243 controlled Qwen3 RL post-training runs (0.6B, 1.7B, 4B) crossing PPO, GRPO, and DAPO with three on-policy rollout schedules, algorithm choice dominates update cost, lower request idle often slows training by inflating discarded tokens, and forecasting 4B cost within 12% requires fitting at least two model sizes."
+  zh: "在 243 次受控 Qwen3 强化学习后训练（0.6B、1.7B、4B）中，交叉评测 PPO、GRPO、DAPO 与三种在策略调度后发现：算法决定成本大头，压低请求空闲率往往因废票令牌暴涨反而拖慢训练；单尺寸拟合跨规模预测全面失真，双尺寸拟合在 4B 上将误差压到 12% 以内。"
+date: 2026-12-15T19:25:00+08:00
+paperDate: 2026-12-11
+tags: ["arxiv", "ai", "cs.lg", "reinforcement-learning", "llm-systems", "scaling"]
+image: "/arxiv-visuals/arxiv-rl-post-training-systems-cost.png"
+---
+
+:::en
+**Paper**: [2612.19411](https://arxiv.org/abs/2612.19411) — Beyond the Reward Curve: Profiling and Predicting the Systems Cost of RL Post-Training
+**Authors**: Zhenhao Zhang, Shuang Feng, Xinyi Yang
+**Categories**: cs.AI, cs.DC, cs.LG
+**Reading scope**: Full arXiv HTML version (`https://arxiv.org/html/2612.19411`, Sections 1–8 and Appendices A–F, with summary tables in G–I consulted for exact figures) plus visual inspection of Figures 1–3 rendered from the companion PDF.
+
+## The Problem
+
+Suppose you are budgeting a reinforcement-learning post-training run on mathematical reasoning (`MATH`) in a `verl` and `vLLM` stack: 128 prompts per update, 8 sampled responses per prompt, up to 2,048 tokens per response on A100 40GB GPUs (Section 3.1, Table 1).
+When teams compare PPO, GRPO, and DAPO—or bolt on a rollout scheduler to tame long-tail generation stragglers—they usually look at reward curves over update steps and glance at a few tempting systems proxies: how much request idle time a scheduler removes, whether `nvidia-smi` shows the GPU near 100% busy, or how parameter count scales from a small pilot model to the target size.
+
+The catch is that "one RL update" hides wildly different amounts of actual token generation, discarded rollouts, and critic computation (Section 1).
+PPO trains an extra value network, GRPO drops the critic in favor of group-relative advantages, and DAPO dynamically filters out zero-variance groups—meaning it may generate multiple rollout batches just to assemble one accepted training batch.
+Meanwhile, rollout schedulers like RollPacker-style tail batching (`Tail`) and SortedRL-style online length scheduling (`Sorted`) try to keep GPUs busy while long responses finish, but they do so by oversampling, aborting unfinished requests, and regenerating deferred prompts later.
+
+Zhenhao Zhang, Shuang Feng, and Xinyi Yang run a disciplined, 243-run controlled study on Qwen3-Base at 0.6B, 1.7B, and 4B parameters (one A100 40GB per run at 0.6B and 1.7B, two GPUs at 4B; 81 formal runs and 63 configurations per size, totaling over 2,200 recorded GPU-hours) to test which cost signals actually hold up and whether small-scale profiling can predict larger-model costs before running them (Sections 1, 3, and Reproducibility Statement).
+
+## The Explanation
+
+Instead of counting only accepted training tokens or staring at update counts, the authors instrument every run with strict token-level accounting—tracking **attempted** versus **accepted** response tokens, splitting each update into generation-plus-reward, training, and other overhead (weight sync), and scoring **ex ante, hash-frozen** cross-scale forecasts before a single target-size run launches (Sections 3.3, 4, and 6.2).
+
+![Three-panel summary of RL post-training systems cost across 0.6B, 1.7B, and 4B: algorithm dominance, lower request idle producing slower updates, and 1-size versus 2-size forecast accuracy](/arxiv-visuals/arxiv-rl-post-training-systems-cost/fig1-rl-systems-cost-overview.png)
+
+### 1. Algorithm choice dominates—and DAPO quietly overtakes PPO at 4B
+
+Across all 243 runs, synchronous GRPO (`GRPO Sync`) is the cheapest default configuration at every model size: **168.1 seconds** per update at 0.6B, **205.5 seconds** at 1.7B, and **265.6 seconds** at 4B on two GPUs (Section 6.1, Table 3, Figure 1a).
+Synchronous PPO costs **1.41 to 1.59 times** as much (`237.0 s`, `327.6 s`, and `413.7 s`) because its learned critic balloons the training phase (`169.1 s` vs. GRPO's `94.4 s` at 0.6B, Section 5.1).
+
+DAPO tells an even sharper scaling story.
+Because dynamic sampling discards **58% to 62%** of generated response tokens under Sync (`58.3%` at 0.6B, drawing roughly 328 fresh prompts per update to fill 128 accepted groups, Table 2 and Table 4), DAPO's Sync cost premium over GRPO swells from **27%** at 0.6B (`214.1 s`) to **48%** at 1.7B (`303.6 s`) to **61%** at 4B (`426.5 s`)—overtaking PPO (`413.7 s`) as the single most expensive algorithm at 4B (Section 6.1, Table 3).
+At the same time, DAPO's accuracy edge shrinks as models get stronger: the gap between DAPO's and GRPO's nine-run MATH-500 means narrows from **3.2 points** at 0.6B (`54.9%` vs. `51.7%` across schedules, Table 17) down to **1.6 points** at 1.7B and **1.2 points** at 4B—smaller than the largest single-configuration seed standard deviation (`1.9` and `1.4` points, Section 6.1).
+
+### 2. Lower request idle and high GPU utilization both mislead
+
+The most counterintuitive finding hits rollout scheduling directly (Sections 5.2 and 6.1, Table 2, Figure 1b).
+At 0.6B, `GRPO Sorted` slashes request idle time from Sync's **51.2%** all the way down to **30.7%**—yet slows training down from **168.1 seconds to 202.6 seconds** per update (a `0.83×` speedup!).
+Why?
+To keep batches packed without breaking on-policy complete groups, `Tail` and `Sorted` generate speculative extras, abort unfinished trajectories, and regenerate deferred prompts from scratch under later policies—inflating attempted response tokens by **35% to 53%** for GRPO and PPO (discarding `28%–38%` of response work across sizes, and `71%–75%` for `DAPO Tail`, Sections 5.2 and 6.1, Table 4).
+
+Across all three sizes, **four of the six scheduler ports** (`GRPO Tail`, `GRPO Sorted`, `PPO Sorted`, and `DAPO Tail`) are slower than Sync at every size; `Sorted` achieves the lowest request idle for GRPO and PPO at all three sizes while being their slowest schedule (Section 6.1, Figure 2).
+Only `PPO Tail` is never slower than Sync (`1.00×`, `1.12×`, and `1.06×`).
+Meanwhile, `nvidia-smi` GPU utilization misses the straggler tail completely: generation looks **97.6% to 99.4% busy** (`0.6%–2.4%` utilization idle) while request idle sits at `30.5%–51.2%` and actual generation hardware FLOP utilization (HFU) is only **4.5% to 5.1%** (Appendix C.3, Table 5).
+
+Even worse for rollout-scheduling optimism, scheduling's leverage shrinks as models scale up.
+From 0.6B to 4B, training's share of a Sync update climbs from **56% to 75%** for GRPO (**71% to 84%** for PPO, **38% to 55%** for DAPO) while Sync generation time actually drops (`71.0` to `64.9` to `60.9 s` for GRPO), narrowing the matched speedup range across all 42 workload pairs from `0.70–1.12` at 0.6B to `0.88–1.09` at 4B (Section 6.1, Figure 2b, Figure 4).
+
+### 3. Why a 2.89× larger model only costs 1.23× more—and breaks single-size cost models
+
+To predict update cost cleanly, the authors build a simple three-phase linear work model (`generation + reward`, `training`, and `other`) where generation work uses architecture-derived prefill and decode FLOPs over **attempted** tokens, training work uses **accepted** tokens (plus PPO's critic), and `other` uses BF16 model bytes (Section 4.2, Appendix B.3).
+Within 0.6B, leaving out one full workload configuration at a time, this model hits **3.45% MAPE** across all 63 cells (`2.58%` on the 9 defaults, max `14.19%`, Section 5.5).
+Better yet, across 21 same-seed reruns where raw wall time drifted by `-10.9%` to `+15.4%` (RMS `6.19%`) because stochastic rollouts changed response length, dividing by the model's work prediction collapses paired RMS down to **2.17%** (Section 5.6, Table 11).
+
+Then comes the cross-scale reality check (Section 6.2, Table 3, Figure 3).
+Before running a single 1.7B experiment, the authors froze their 0.6B zero-intercept model (recorded by SHA-256 hash) and forecast all 63 configurations at 1.7B.
+**It overestimated every single 1.7B configuration by 1.92× to 3.33×** (**128.6% MAPE**; still **100.7% MAPE** even when plugged into measured 1.7B token counts!).
+Why did a model that nailed 0.6B within 3.45% blow up so badly?
+Because scaling Qwen3 from 0.6B to 1.7B multiplies parameters by **2.89×**, yet median update time grew only **1.23×** (`1.08–1.42×` at default): both sizes have 28 layers and the same KV-cache bytes per token, so measured generation time per attempted token barely budged (`94.4` vs. `89.6` microseconds) while effective compute jumped from `14.6` to `38.0` TFLOP/s in generation and `56.3` to `91.7` TFLOP/s in training (Section 6.2, Appendix D.6).
+A single-size zero-intercept fit froze time-per-FLOP at 0.6B's low utilization and projected a `3.07×` generation overestimate and `1.80×` training overestimate onto 1.7B.
+
+![Forecast versus measured seconds per update for all 126 cross-scale configurations at 1.7B and 4B, alongside signed 4B forecast errors by workload](/arxiv-visuals/arxiv-rl-post-training-systems-cost/fig3-cross-scale-forecasts.png)
+
+Once the authors refitted the phase model across **two** sizes (`0.6B + 1.7B`, adding nonnegative shared phase intercepts, extrapolating log tokens linearly in log parameters, and assuming `0.85` two-GPU parallel efficiency) and froze that artifact before any 4B run started, accuracy snapped into place: **12.0% MAPE** across all 63 configurations at 4B, **2.2% MAPE** on the 9 default configurations (`2.5%` on 27 core runs), training allocator memory within **1%** (`0.90%` APE), and it **predicted DAPO overtaking PPO at 4B before the runs ever ran** (`425.9` vs. `420.2 s` forecast; `426.5` vs. `413.7 s` measured, Section 6.2, Table 3, Figure 3a).
+
+## Core Concepts
+
+### Attempted vs. Accepted Token Work
+In RL post-training, accepted training tokens only tell half the cost story.
+Dynamic sampling (DAPO) and speculative/aborted rollout scheduling (`Tail`, `Sorted`) generate huge volumes of **attempted** tokens that never enter the gradient step (`58%–62%` discarded in DAPO Sync; `71%–75%` in DAPO Tail, Table 2 and Section 6.1).
+Charging generation FLOPs to attempted tokens and training FLOPs to accepted tokens explains both why lower request idle can slow updates down and why same-seed timing variance shrinks from `6.19%` to `2.17%` RMS after work normalization (Section 5.6).
+
+### Request Idle vs. Realized Speedup
+Request idle (`Section 4.1`, Eq. 2) measures the gap between average request duration and the slowest straggler in a round.
+Because `Tail` and `Sorted` cut that gap by injecting extra speculative work and regenerating deferred prompts, request idle drops `8–22` percentage points at 1.7B and 4B while 13 of 18 size-schedule cells end up slower than Sync (Figure 2a).
+Request idle is therefore a tail-shape diagnostic, not a throughput proxy.
+
+### Multi-Size Phase Calibration (Slopes Plus Intercepts)
+Small models under-utilize modern GPUs during memory- and launch-bound decoding, so a zero-intercept slope fitted at one size conflates fixed per-token overhead with marginal FLOP cost.
+Fitting across at least two sizes separates the fixed intercept from the compute slope—cutting ex-ante cross-scale MAPE from `128.6%` (0.6B to 1.7B) down to `12.0%` overall and `2.2%` at the default workload (0.6B + 1.7B to 4B, Section 6.2).
+
+## The Insight
+
+RL post-training cost is governed by **attempted token work split by phase**, not by update count, request idle, `nvidia-smi` utilization, or parameter-count ratios.
+In single-node on-policy `verl/vLLM` runs at 0.6B–4B, algorithm choice (PPO critic overhead and DAPO's 58–62% token discard rate) outweighs rollout scheduling by a wide margin—and because small models sit in an overhead-dominated regime, no single-size cost model can safely extrapolate to larger models without calibrating on at least two sizes.
+
+## A Critical Reading
+
+This paper sets a high bar for empirical systems discipline: hash-frozen ex-ante forecasts scored without refitting, same-seed rerun variance decomposition, a dedicated-GPU ablation (`Section 5.7`), and candid reporting of every failed attempt and proposal change (including dropping a planned `Qwen3-8B` tier before running, Appendix F.1).
+Several real boundaries apply when reading its conclusions:
+
+- **Cancellation inside the 4B 12.0% MAPE.** As the authors transparently show (Section 6.2, Figure 3b, Appendix D.7), the 4B forecast overestimates generation by `1.37×` and underestimates training by `0.90×` (with 41 of 63 configurations benefiting from partial cancellation), and systematically overestimates half-batch sweeps (`+24.3% / +25.8%` at `n=4` / `P=64`, peaking at `+42.4%`) while underestimating double-batch sweeps (`-10.9% / -11.2%`). A later 1.7B probe also measured actual two-GPU parallel efficiency at `0.73` (`0.92` generation, `0.67` training, `0.47` weight sync) versus the `0.85` assumed in the 4B forecast (Appendix D.3).
+- **Size and layout are confounded at 4B.** Moving from 1.7B (1 GPU) to 4B (2 GPUs with FSDP2 CPU offload) changes both parameter count and multi-GPU communication at once (Section 7).
+- **On-policy single-node scheduler ports differ from distributed disaggregated stacks.** The paper evaluates on-policy ports of RollPacker and SortedRL on 1–2 A100 40GB GPUs with CPU offloading (Section 2, Section 7). In large disaggregated clusters where generation and training run on separate pools (or with async staleness as in AReaL/StreamRL), rollout scheduling can behave very differently.
+- **First-50 window undercounts late-stage DAPO cost.** Because DAPO's group acceptance rate drops later in training, multiplying first-50 time by 100 undercounts 100-update GPU-hours by `3.25%` overall and by `9.08%–10.45%` for DAPO (Appendix E). Also, the dedicated-GPU ablation (`Section 5.7`) showed a median `7.7%` speedup (`-9.9%` in offloaded training) over the shared node, confirming absolute wall times require machine-specific phase factors.
+
+## What You Can Use
+
+If you are planning compute budgets or tuning an RL post-training pipeline (GRPO, PPO, or DAPO), four concrete practices transfer directly:
+
+1. **Instrument attempted tokens alongside accepted tokens from day one.** Log discarded response work (`1 - accepted / attempted`) and phase wall times separately (`generation + reward`, `training`, `weight sync`). Ignore `nvidia-smi` busy percentages during decoding—they read ~99% even at 4.5% FLOP utilization and 50% request idle (Table 5).
+2. **Treat rollout-scheduler "idle reduction" with skepticism unless net update time drops.** Before keeping tail batching or length-sorted scheduling in an on-policy stack, check whether extra speculative/regenerated tokens outweigh the tail savings—especially as your model grows and training consumes 75%–84% of each update (Figure 4).
+3. **Price DAPO's dynamic sampling premium against shrinking accuracy gains.** At larger base models, check whether DAPO's 48%–61% cost premium over GRPO Sync (and ~10% late-run acceptance decay) is still buying meaningful held-out accuracy beyond seed noise (Table 17, Appendix E).
+4. **Never extrapolate RL compute budgets from a single pilot model size.** Profile at least **two** model sizes on your target hardware layout and fit a phase-split model with nonnegative intercepts before forecasting a larger run; when switching machines, fit one quick multiplicative factor per phase (`Section 5.7` cut cross-machine MAPE from `5.8%` to `2.5%`).
+:::
+
+:::zh
+**论文**: [2612.19411](https://arxiv.org/abs/2612.19411) — Beyond the Reward Curve: Profiling and Predicting the Systems Cost of RL Post-Training
+**作者**: Zhenhao Zhang, Shuang Feng, Xinyi Yang
+**分类**: cs.AI, cs.DC, cs.LG
+**阅读范围**: 完整阅读 arXiv HTML 原文（`https://arxiv.org/html/2612.19411`，包含正文第 1–8 节与附录 A–F，并核对附录 G–I 汇总表），同时结合配套 PDF 渲染核对了图 1 至图 3。
+
+## 问题
+
+假设你正准备在 `verl` 加 `vLLM` 的训练栈里，给一次数学推理（`MATH`）强化学习后训练做算力预算：每次更新采 128 道题、每题采 8 条回复、最长 2,048 个令牌，跑在 A100 40GB 显卡上（第 3.1 节、表 1）。
+团队在比较 PPO、GRPO、DAPO，或者决定要不要加一套长尾 rollout 调度器时，最常干的事是盯着横轴为“更新步数”的奖励曲线，顺手再瞄一眼几个看似靠谱的系统代理指标：调度器压掉了多少请求空闲率、`nvidia-smi` 的显卡利用率是不是接近 100%，或者按参数量倍率把小模型实测时间乘上去估算大模型成本。
+
+问题在于，同样画在横轴上的“一次更新”，背后藏着天差地别的真实计算量（第 1 节）。
+PPO 多养了一个需要训练的价值网络（critic）；GRPO 去掉了价值网络改用组内相对优势；DAPO 则通过动态采样把组内全对或全错的无信息样本直接扔掉，往往要多生成几批回复才凑够一批能拿去训练的数据。
+再加上 RollPacker 式的尾部批处理（`Tail`）或 SortedRL 式的按长度在线调度（`Sorted`），表面上在填补长尾等待空隙，实则引入了超额投机生成、中途打断和延后重算。
+
+Zhenhao Zhang、Shuang Feng 和 Xinyi Yang 在 Qwen3 基座模型的 0.6B、1.7B 和 4B 三个尺寸上，一口气跑完 **243 次受控正式实验**（0.6B 和 1.7B 单卡、4B 双卡；每个尺寸 81 次正式运行、63 种配置，累计正式与相关记录超 2,200 GPU 小时），正面回答两个工程核心问题：到底哪些成本真正决定每次更新的耗时？小模型实测能不能在开跑前准确预测大模型的系统开销？（第 1 节、第 3 节、复现说明）
+
+## 翻译
+
+作者没有只看“最终拿去训练的令牌数”，而是把每次更新的**尝试生成令牌**与**最终采纳令牌**彻底分账，把单步耗时拆成“生成与奖励”“训练”“其他开销（含权重同步）”三段，并且在 1.7B 和 4B 任何一次运行启动前，先把预测公式与结果做哈希冻结，等全部跑完再一次性盲评打分（第 3.3、4、6.2 节）。
+
+![跨 0.6B、1.7B、4B 三个尺寸的 RL 后训练系统成本总览：算法决定主导开销、更低空闲率反而更慢、单尺寸与双尺寸预测对比](/arxiv-visuals/arxiv-rl-post-training-systems-cost/fig1-rl-systems-cost-overview.png)
+
+### 1. 算法选择决定成本大头，4B 时 DAPO 反超 PPO
+
+横跨全部 243 次实验，同步 GRPO（`GRPO Sync`）在三个模型尺寸的默认负载下始终是最省的基准：0.6B 单步 **168.1 秒**，1.7B 为 **205.5 秒**，4B 双卡为 **265.6 秒**（第 6.1 节、表 3、图 1a）。
+同步 PPO 始终要贵出 **1.41 到 1.59 倍**（三个尺寸分别为 `237.0`、`327.6` 和 `413.7` 秒），根源就在额外的价值网络让训练阶段大幅膨胀（0.6B 上 PPO 训练阶段均耗 `169.1` 秒，而 GRPO 只有 `94.4` 秒，第 5.1 节）。
+
+更值得留意的是 DAPO 随规模的变化。
+动态采样在同步模式下直接丢弃了 **58% 到 62%** 的已生成回复令牌（0.6B 为 `58.3%`，每次更新平均要抽约 `328` 道新题才凑够 `128` 组有效训练批次，表 2、表 4）。
+结果，DAPO 相对 GRPO 的同步成本溢价一路走高：从 0.6B 的 **27%**（`214.1` 秒），涨到 1.7B 的 **48%**（`303.6` 秒），再到 4B 的 **61%**（`426.5` 秒），在 4B 上正式反超 PPO（`413.7` 秒）成为最烧时间的算法（第 6.1 节、表 3）。
+反观精度收益却在收窄：DAPO 与 GRPO 在九次核心运行上的 MATH-500 均值差距，从 0.6B 的 **3.2 个百分点**缩小到 1.7B 的 **1.6 个百分点**，到 4B 只剩 **1.2 个百分点**——已经小于该尺寸下单个配置三粒种子的最大标准差（`1.9` 与 `1.4` 个百分点，第 6.1 节、表 17）。
+
+### 2. 请求空闲率降了，训练反而变慢；显卡“满载”全是假象
+
+全文最反直觉的发现砸在 rollout 调度器身上（第 5.2、6.1 节、表 2、图 1b）。
+在 0.6B 上，`GRPO Sorted` 把请求空闲率从同步模式的 **51.2%** 一举砍到 **30.7%**，可单步耗时却从 **168.1 秒暴涨到 202.6 秒**（加速比只有 `0.83×`，反而慢了 17%！）。
+账算得很清楚：为了在保持完整在策略分组的前提下减少等待，`Tail` 和 `Sorted` 必须超额采样、打断未完成请求并在后续步里重头生成延后题目，结果把 GRPO 和 PPO 的尝试回复令牌数推高了 **35% 到 53%**（三个尺寸上丢弃 `28%–38%` 的回复工作，`DAPO Tail` 丢弃率甚至飙到 `71%–75%`，第 5.2、6.1 节、表 4）。
+
+放眼三个尺寸，**六组调度移植里有四组**（`GRPO Tail`、`GRPO Sorted`、`PPO Sorted`、`DAPO Tail`）在每一个尺寸上都比同步模式更慢；`Sorted` 在三个尺寸上请求空闲率全都最低，却在 GRPO 和 PPO 上稳居最慢（第 6.1 节、图 2）。
+只有 `PPO Tail` 从未慢于同步（加速比 `1.00×`、`1.12×`、`1.06×`）。
+与此同时，`nvidia-smi` 显卡利用率彻底遮蔽了长尾：生成阶段显存核看起来 **97.6% 到 99.4%“忙碌”**（利用率空闲仅 `0.6%–2.4%`），可请求级空闲高达 `30.5%–51.2%`，真实的生成硬件浮点利用率（HFU）只有区区 **4.5% 到 5.1%**（附录 C.3、表 5）。
+
+而且模型越大，rollout 调度能抠出的油水越少。
+从 0.6B 升到 4B，训练阶段在同步单步中的占比节节攀升：GRPO 从 **56% 升到 75%**，PPO 从 **71% 升到 84%**，DAPO 从 **38% 升到 55%**；同期 GRPO 同步生成耗时反倒从 `71.0` 秒降到 `64.9` 再到 `60.9` 秒，导致全部 42 组负载对比的调度加速比区间从 0.6B 的 `0.70–1.12` 收窄到 4B 的 `0.88–1.09`（第 6.1 节、图 2b、图 4）。
+
+### 3. 2.89 倍参数只多花 1.23 倍时间——以及为何单尺寸外推全线崩盘
+
+为了把成本预测做扎实，作者构建了按三阶段拆分的工作量模型（第 4.2 节、附录 B.3）：生成阶段按模型结构估算**尝试令牌**的预填充与解码浮点量，训练阶段按**采纳令牌**算浮点量（PPO 加上 critic），其他阶段用 BF16 模型字节数做代理。
+在 0.6B 内部做留一配置交叉验证（63 个配置逐一留出），模型在未见负载上的平均绝对百分比误差（MAPE）低至 **3.45%**（9 个默认配置仅 `2.58%`，最大 `14.19%`，第 5.5 节）。
+更有说服力的是同种子复测：作者把 20 组配置用完全相同的随机种子重跑（21 对样本），原始耗时因为随机采出回复长短不同而波动了 `-10.9%` 到 `+15.4%`（均方根 `6.19%`），可一旦用该模型按实际工作量归一化，配对残差均方根立刻坍缩到 **2.17%**（第 5.6 节、表 11）。
+
+真正的戏剧转折发生在跨尺寸盲测（第 6.2 节、表 3、图 3）。
+在 1.7B 启动第一条命令之前，作者冻结了仅基于 0.6B 拟合的无截距公式（记录 SHA-256 哈希），直接预测 1.7B 全部 63 个配置。
+结果**惨败：所有 63 个配置全部被高估 1.92 倍到 3.33 倍**，总 MAPE 高达 **128.6%**（哪怕喂入 1.7B 实测令牌数，条件 MAPE 仍有 `100.7%`）。
+为什么 0.6B 内精度 `3.45%` 的模型一换尺寸就错得离谱？
+因为 Qwen3 从 0.6B 涨到 1.7B 参数量翻了 **2.89 倍**，但 63 个配置的中位单步耗时只涨了 **1.23 倍**（默认负载仅 `1.08–1.42×`）：两个尺寸同样是 28 层、每令牌 KV 缓存字节数完全一致，解码耗时主要卡在访存与固定开销而非纯算力，每尝试令牌的实测生成时间几乎纹丝不动（`94.4` 微秒对比 `89.6` 微秒），而有效算力吞吐却从生成 `14.6` 跃升至 `38.0` TFLOP/s、训练从 `56.3` 跃升至 `91.7` TFLOP/s（第 6.2 节、附录 D.6）。
+单尺寸无截距拟合把 0.6B 极低的硬件效率锁死成了恒定斜率，结果把 1.7B 生成阶段高估了 `3.07×`、训练高估了 `1.80×`。
+
+![1.7B 与 4B 共 126 组配置的预测与实测单步耗时对比，以及 4B 按负载拆分的带符号预测误差](/arxiv-visuals/arxiv-rl-post-training-systems-cost/fig3-cross-scale-forecasts.png)
+
+随后作者用 **0.6B 与 1.7B 两个尺寸**重新拟合，给每个阶段加上非负共享截距项，按对数参数量线性外推令牌数并假设双卡并行效率为 `0.85`，同样在 4B 任何实测之前完成哈希冻结。
+这一次，预测在 4B 上稳稳落地：全部 63 个配置总 MAPE **12.0%**，9 个默认配置仅 **2.2%**（27 次核心运行 `2.5%`），训练显存分配峰值误差在 **1% 以内**（`0.90%` APE），并且**提前准确预言了 DAPO 在 4B 上反超 PPO**（预测 `425.9` 对 `420.2` 秒，实测 `426.5` 对 `413.7` 秒，第 6.2 节、表 3、图 3a）。
+
+## 核心概念
+
+### 尝试令牌与采纳令牌分账
+在 RL 后训练里，只看进入梯度的采纳令牌会漏掉最大一块浪费。
+DAPO 的动态采样和 `Tail`/`Sorted` 的投机打断重算，会产生巨量不被训练采纳的尝试令牌（DAPO 同步丢弃 `58%–62%`，`DAPO Tail` 高达 `71%–75%`，表 2、第 6.1 节）。
+把生成浮点量算在尝试令牌上、把训练浮点量算在采纳令牌上，才能同时解释“为何空闲率降了反倒更慢”以及“同种子复测波动为何能从 `6.19%` 压到 `2.17%`”。
+
+### 请求空闲率 vs. 真实加速比
+请求空闲率（第 4.1 节公式 2）刻画的是一轮生成里平均请求耗时与最慢长尾请求之间的落差。
+由于 `Tail` 和 `Sorted` 是靠增加投机生成与重算来抹平这个落差，1.7B 与 4B 上它们虽把请求空闲压低了 8 到 22 个百分点，却有 13/18 个“尺寸×调度”单元比同步更慢（图 2a）。
+请求空闲率只能诊断尾部分布，不能当吞吐指标用。
+
+### 双尺寸分阶段截距校准
+小模型在解码和 offload 训练中高度受限于固定开销与访存，单尺寸无截距拟合会把固定开销错误折算成“每浮点耗时”。
+至少横跨两个模型尺寸拟合带截距的分阶段公式，才能拆开固定底噪与边际算力斜率，把跨规模预测误差从 `128.6%` 拉回 `12.0%`（默认负载 `2.2%`，第 6.2 节）。
+
+## 洞见
+
+强化学习后训练的系统成本，由**分阶段的尝试令牌工作量**决定，而不是由更新步数、请求空闲率、`nvidia-smi` 利用率或参数量倍率决定。
+在 0.6B–4B 的单机在策略 `verl/vLLM` 体制下，算法本身的机制开销（PPO 的 critic 与 DAPO 约六成的令牌丢弃率）远比 rollout 调度器分量更重；而且由于小模型处于固定开销主导区，任何只在一个尺寸上标定的成本模型都不能直接拿去外推更大模型，至少需要两个尺寸校准。
+
+## 博导审稿
+
+这篇论文的实验工程规范堪称典范：跨规模预测全部先哈希冻结再事后盲评，补了同种子复测误差拆解和独占单卡对照实验（第 5.7 节），连原计划里的 `Qwen3-8B` 为何在 11 月 7 日取消、哪些运行触碰采样上限都交代得清清楚楚（附录 F.1–F.2）。
+但把结论外推到自家集群前，必须看清四项实打实的边界：
+
+- **4B 总误差 12.0% 内部存在阶段误差相消。** 作者坦承（第 6.2 节、图 3b、附录 D.7），4B 预测把生成高估了 `1.37×`、把训练低估了 `0.90×`（63 个配置里有 41 个落在正负部分抵消的象限里），且误差随单步序列数系统性偏移——序列减半的负载（`n=4`、`P=64`）被高估 `+24.3% / +25.8%`（最高 `+42.4%`），序列翻倍的负载（`n=16`、`P=256`）被低估 `-10.9% / -11.2%`。事后在 1.7B 上补测的双卡并行效率实为 `0.73`（生成 `0.92`、训练 `0.67`、权重同步 `0.47`），低于 4B 预测假设的 `0.85`（附录 D.3）。
+- **4B 将模型尺寸与双卡通信耦合在了一起。** 从 1.7B 单卡跳到 4B 双卡（FSDP2 + CPU offload），并行通信变化和参数增长混杂在一起（第 7 节）。
+- **单机在策略移植不代表分布式异步框架上限。** 本文评测的是 `RollPacker` 和 `SortedRL` 在 1–2 张 A100 40GB 上保持严格在策略与完整分组的本地移植版（第 2、7 节）；在生成与训练彻底分离池化、或允许异步陈旧策略（如 AReaL、StreamRL）的大规模集群里，调度的收益空间可能完全不同。
+- **前 50 步窗口低估了 DAPO 的后期成本。** 随着训练推进 DAPO 的组采纳率下降，用前 50 步单步耗时乘 100 会把 100 步总 GPU 小时整体低估 `3.25%`，而在 DAPO 上低估达 `9.08%–10.45%`（附录 E）；此外独占单卡消融显示（第 5.7 节），换机器后中位耗时快了 `7.7%`（主要来自 offload 训练快 `9.9%`），绝对耗时仍需按机器标定阶段系数。
+
+## 启发
+
+如果你正在给 GRPO、PPO 或 DAPO 后训练做算力预算与性能调优，可以直接照搬四条做法：
+
+1. **上线第一天就把“尝试令牌”和“采纳令牌”分开打点。** 同步记录丢弃率（`1 - 采纳 / 尝试`）和三阶段墙钟耗时；别再拿解码期 99% 的 `nvidia-smi` 忙碌率当效率证明——它完全能与 4.5% 的浮点利用率和 50% 的请求空闲率并存（表 5）。
+2. **评审 rollout 调度器只看净单步耗时，不看请求空闲率。** 在在策略栈里引入尾部批处理或长度排序前，先核对多出来的投机和重算令牌有没有吃光长尾收益——尤其在模型变大、训练吃掉 75%–84% 单步时间之后（图 4）。
+3. **拿 DAPO 的动态采样溢价对着边际精度收益算账。** 基座模型变强后，检查 DAPO 相对 GRPO 同步多出来的 48%–61% 时间开销（以及后期采纳率下滑带来的约 10% 额外成本），换来的验证集提升是否已经落进种子方差之内（表 17、附录 E）。
+4. **绝不用单一小尺寸外推大模型 RL 预算。** 至少在目标硬件拓扑上实测两个尺寸、拟合带非负截距的分阶段模型后再外推；换机时只需为每阶段补标一个简单缩放系数（第 5.7 节靠三个阶段系数把跨机 MAPE 从 `5.8%` 压到了 `2.5%`）。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.19411 (SHA-256: 4e10162dcd32f5fc42a74810ab3de296394dd92f1a57f04a9fcd25924a851609), Sections 1-8 and Appendices A-F with summary tables in G-I; Figures 1-3 visually inspected from https://arxiv.org/pdf/2612.19411 (SHA-256: e03560ad0ebfdad6d5030ee9f1547404a837e6e572452ef677d7efdafa991d3d). */}
