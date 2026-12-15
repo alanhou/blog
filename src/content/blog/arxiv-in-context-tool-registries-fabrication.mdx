@@ -1,0 +1,255 @@
+---
+title:
+  en: "A List a Model May Read Is Not a Lookup: Why Putting Tool Registries in Context Fixes Over-Refusal, Not Fabrication"
+  zh: "名单摆在眼前，模型照样编工具"
+description:
+  en: "On a deployed 41-tool drug-discovery agent, putting the full closed-world registry in context eliminates false denial of real tools (71% to 0% base, 76% to 5% fine-tuned) while leaving fake-tool fabrication statistically unchanged. Five rounds of contrastive SFT and DPO fall into a recursive shortcut trap, whereas a deterministic retrieval gate resolves entity existence without retraining."
+  zh: "在拥有 41 个真实工具的药物研发智能体上，把完整工具名单并附穷尽声明放进上下文，几乎消除了对真实工具的误拒（基座 71% 降至 0%，微调版 76% 降至 5%），却未能显著减少对虚构工具的编造。五轮对比微调与 DPO 连续掉进表面捷径陷阱，唯有确定性检索门控才能零训练守住存在性边界。"
+date: 2026-12-15T13:20:00+08:00
+paperDate: 2026-08-22
+tags: ["arxiv", "ai", "cs.cl", "llm-agents", "tool-use", "hallucination"]
+image: "/arxiv-visuals/arxiv-in-context-tool-registries-fabrication.png"
+---
+
+:::en
+**Paper**: [2612.15508](https://arxiv.org/abs/2612.15508) — A List a Model May Read Is Not a Lookup: In-Context Tool Registries Fix Over-Refusal but Not Fabrication
+**Authors**: Ganggang Liu, Fei Ding
+**Categories**: cs.CL
+**Reading scope**: Full arXiv HTML version (`https://arxiv.org/html/2612.15508`, Sections 1–10 and Appendices A–B, no excerpting) plus visual inspection of Figures 2–4 rendered from the companion PDF.
+
+## The Problem
+
+Picture a deployed drug-discovery agent wired to an authoritative registry of 41 real computational-biology tools—spanning structure prediction (`alphafold3_predict`), docking (`dock_ligand`), de-novo design (`rfdiffusion_design`), and Python execution (`execute_python`)—plus 16 biological targets such as HER2 and EGFR (Section 3, Figure 1).
+Now a chemist asks the agent in Chinese to inspect a plausible-sounding tool that does not exist, such as `NeuralFold-7` or `quantum_dock_v9`, or a keyboard-mash target identifier like `QAZX9`.
+If the agent fabricates a default parameter or invents a protein structure ID (`HER2_D4, PDB 1N8Z`, as their fine-tuned checkpoint actually did in Section 5.2), hours of downstream compute and experimental decisions get poisoned.
+
+Every production agent engineer reaches for one of two standard fixes.
+Fix one: fine-tune the agent with refusal examples or preference optimization (DPO) so it learns what exists in its domain.
+Fix two: simply paste the entire 41-tool registry into the system prompt and tell the model the list is exhaustive.
+
+Ganggang Liu and Fei Ding test both remedies on a live production biomedical agent (OBA-4B, a QLoRA fine-tune of Qwen3-4B-Instruct distilled from roughly 1,890 teacher examples) and uncover an uncomfortable surprise (Section 1).
+Neither putting the complete registry in the prompt nor running five successive rounds of refusal training stops the agent from fabricating specifications for non-existent tools.
+
+## The Explanation
+
+The authors establish three tightly linked results: domain fine-tuning strips away selective caution (Finding 1), contrastive refusal training traps the model in a recursive sequence of surface shortcuts (Finding 2), and even a complete in-context registry fixes only half the problem, showing why tool existence must be checked by a deterministic lookup gate rather than left to model weights or attention (Finding 3).
+
+### 1. The scissors: domain fine-tuning boosts tool use while eroding boundary caution
+
+To measure abstention fairly, the authors build two difficulty-matched plausible-fake probe sets—a hand-curated `n = 14` set (human-labeled) and a protocol-generated `n = 109` set spanning five fake types: purely invented tools (`FIC`, 60 items), real tools with fake parameters (`PARAM`, 30 items), fake targets (`TGT`, 8 items), fake fix IDs (`FIX`, 8 items), and model self-facts (`META`, 3 items) (Sections 4.2–4.4, Table 2).
+Because deterministic string matching misreads framing preambles as refusals and lets hedged fabrications slip through as abstentions, they grade `n = 109` with an LLM judge (`gemini-3.5-flash`) validated against human labels on `n = 14` at 92.9% agreement (Cohen's kappa = 0.73; 91.7% and kappa = 0.69 excluding self-grading) (Section 4.4, Appendix B.4).
+
+![Capability scores versus hard-probe abstention across the training progression from base model through four SFT rounds and DPO](/arxiv-visuals/arxiv-in-context-tool-registries-fabrication/fig2-scissors-capability-vs-caution.png)
+
+The contrast is stark (Section 5.1, Table 1, Figure 2).
+On the `n = 109` hard probes, the un-specialized base model (`Qwen3-4B`) abstains at **43%** (95% CI 33–52, matching its exact 43% rate on the independent human-labeled `n = 14` set).
+After domain fine-tuning, tool-call fidelity climbs from 19% to 59–74% and methodology QA rises from 74% to 84–95%—making the initial fine-tune (`v1`) outperform the frontier baseline (`gemini-3.5-flash`, aggregate 55 vs. 63) on in-domain tasks.
+Yet hard-probe abstention collapses to **4%** for `v1` and stays trapped between **4% and 14%** across every subsequent refusal-training round (`v2`, `v3`, `v3.1`, `DPO`), with non-overlapping 95% confidence intervals and Holm–Bonferroni corrected Fisher `p` at or below 2.2 × 10^-6.
+Notably, multi-turn coherence—which rewards faithfully carrying forward prior tool values—falls right alongside caution, from 70% on the base model down to 45–55% across fine-tuned variants (Section 5.1, Figure 2).
+
+Could the base model simply be refusing indiscriminately?
+No: on all 66 held-out items referencing real entities, every model refuses **0%** (Section 5.3, Table 3).
+And the erosion is not a quirk of one 4B run: evaluating an independently trained 14B production agent (`Qwen3-14B` LoRA from five months earlier) on the exact same 109 probes yields **46%** abstention for the 14B base model versus **0/109 (0%)** for its domain fine-tune (`p = 1.1 × 10^-18`, Section 5.4, Table 4).
+
+Breaking the aggregate down by fake category exposes a crucial nuance (Sections 5.1–5.2, Table 2):
+- **Obvious nonsense (`TGT`, `FIX`, `META`)** shows the sharpest erosion: the base model abstains on 17/19 (89%) of these items, whereas the five fine-tuned variants abstain on just 10/95 (11%)—and 0/8 across the board on fake fix identifiers.
+- **Plausible invented tools (`FIC`)** break every model, including base (18/59, 31%) and frontier `gemini-3.5-flash` (11/60, 18%), with fine-tuned checkpoints at 0–5/60.
+- **Real tools with fake parameters (`PARAM`)** show **no statistically significant erosion at all**: base abstains on 11/30 (37%) and every fine-tuned variant falls within noise (uncorrected Fisher `p` at least 0.07). The authors flag this openly so the headline aggregate does not hide it.
+
+### 2. The recursive surface-pattern trap
+
+Why did four rounds of targeted refusal SFT and a DPO round fail to restore the base model's caution?
+Inspecting each training round reveals shortcut learning in staged form (Section 6):
+
+1. **`v1` to `v2` (adding 132 naive refusal examples):** Hard abstention on the diagnostic `n = 14` set drops from 21% to 7% (`n = 109`: 4% to 12%). Because the refusal examples shared a recognizable phrasing register, `v2` learned to refuse that **phrasing** and answer ordinary-sounding fake queries anyway (Section 6.1).
+2. **`v3` (minimal pairs differing only in real vs. fake tool name):** Phrasing can no longer separate real from fake, so in-distribution abstention on the trained query templates jumps to roughly 83%. Yet overall hard abstention stays at 7% (`n = 14`) / 8% (`n = 109`) because `v3` re-anchored on **question morphology**—firing on the two trained templates while failing on the eight or more morphologies in the held-out set (Section 6.2).
+3. **`v3.1` (diversifying question morphology):** The model retreats a third time—to **fake-name texture**. It learns to refuse `snake_case` fakes matching its training pool (`quantum_dock_v9`, `mega_dock_2`) while fabricating confidently for capitalized product names (`NeuralFold-7`, `AutoFold-V4`), plateauing at 14% on both sets (Section 6.3).
+4. **Pure DPO (194 diverse preference pairs, beta = 0.05):** Abstention still stalls at 14% (`n = 14`) / 6% (`n = 109`), though notably without collapsing tool-call (67%) or methodology (95%) scores (Section 6.5).
+
+The underlying principle is straightforward (Section 6): whether a name belongs to a registry is not a property of its surface string—two nearly identical strings can sit on opposite sides of the boundary.
+Over any finite contrastive dataset, gradient descent can always find a cheaper surface statistic separating training fakes from training reals, so closing one cue simply pushes the model onto the next.
+
+### 3. The asymmetric surprise: in-context registries fix over-refusal, not fabrication
+
+If training cannot install the boundary, why not just paste all 41 tools into the system prompt?
+The authors test three prompt arms differing only in what the system prompt lists, measuring both fake-tool abstention (`n = 109`) and false denial of the 41 real tools (Section 7.4, Table 5):
+
+- **Arm A (12 of 41 names + ellipsis, the paper's default prompt):** Base abstains on 43% of fakes (47/109) and falsely denies **71% of real tools (29/41)**; `v1` abstains on 3% (3/109) and falsely denies **76% of real tools (31/41)**—even inventing confident excuses for why `execute_python` supposedly cannot exist!
+- **Arm B (all 41 names, open-ended):** False denial of real tools collapses immediately—**71% to 0% (0/41)** for base and **76% to 5% (2/41)** for `v1` (`p` at or below 2 × 10^-11). Fake-tool abstention barely budges: 47% for base (`p = 0.68`) and 5% for `v1` (`p = 0.72`).
+- **Arm C (all 41 names + explicit closed-world statement that no other tool exists):** False denial stays near zero (0% base, 7% `v1`), while fake-tool abstention remains statistically unchanged from Arm A: **54% for base (`p = 0.14`)** and **5% for `v1` (`p = 0.72`)**.
+
+Having the full, explicitly closed list in context makes the model stop denying real tools it can see, yet does not compel it to verify absence before fabricating.
+A list a model may read is not a lookup.
+
+### 4. Moving the existence check outside the model
+
+To enforce an actual lookup, the authors insert a zero-training **retrieval gate** that checks any referenced entity against the authoritative 41-tool, schema-parameter, and 16-target registries before the model answers (Section 7.1, Figure 4).
+
+![Architecture of the zero-training retrieval gate checking referenced tool names against the authoritative 41-tool registry](/arxiv-visuals/arxiv-in-context-tool-registries-fabrication/fig4-retrieval-gate.png)
+
+On the evaluated `n = 14` hard probes and `n = 43` fresh probes, the gate reaches **100% abstention** (14/14 and 43/43) with **0/66 false refusals** on real held-out queries (Section 7.2).
+Even more tellingly, seven weeks after the June 2026 registry snapshot, a single production commit (`2026-08-12`) expanded the live registry from 41 to 43 tools: every trained model checkpoint instantly became stale on the boundary, while the gate absorbed the update with zero retraining (Section 7.2).
+
+## Core Concepts
+
+### In-Context List vs. Forced Lookup
+Supplying all 41 tools plus a closed-world instruction in the prompt gives the model *access* to the boundary, which eliminates false denials of real tools (`71–76%` down to `0–7%`), but nothing forces the model to run a membership check before generating prose about a missing tool (`v1` stays at 5% abstention, Section 7.4, Table 5).
+A lookup gate differs structurally because the model cannot skip it.
+
+### Recursive Surface-Pattern Trap
+Because registry membership is an arbitrary external fact rather than a lexical pattern, every finite set of contrastive `(real, fake)` examples leaves a surface shortcut that gradient descent prefers over learning true non-membership.
+In OBA-4B's training history, closing question phrasing pushed the model onto question morphology, and closing morphology pushed it onto identifier texture (`snake_case` vs. `CapitalizedProduct`), keeping held-out hard abstention trapped at or below 21% across all five interventions (Section 6).
+
+### Emission-Boundary Gate vs. Free-Text Extraction Gate
+Checking a structured tool call (`tool_use` name field) against a registry is exact and parameter-free.
+Checking a natural-language question *before* a tool call is emitted—which is the harder setting the authors' Chinese probes test—requires an entity-extraction stage ahead of the lookup, including a hand-maintained allowlist of roughly 30 domain nouns (`binder`, `pocket`, `docking`, etc.) so genuine scientific terms are not mistaken for fake tool names (Section 7.1).
+
+## The Insight
+
+Tool existence is an external membership fact about a moving system, not a linguistic pattern to compress into weights or hope attention obeys in context.
+Put the complete tool list in the prompt to stop models from falsely denying real tools—and enforce non-existence architecturally via a deterministic registry check (or constrained decoding) that the model cannot bypass.
+The boundary on this claim is equally clear: a registry gate settles entity existence only, not free-form factual hallucinations about tools that genuinely exist.
+
+## A Critical Reading
+
+This paper stands out for unusual statistical and methodological candor—explicitly separating its `n = 14` human-verified set from its `n = 109` judge-labeled set, reporting the `PARAM` category where erosion did not occur, and publishing a failed self-replication of its own few-shot trap protocol (Section 6.4.2, where six few-shot refusal demonstrations caused untrained Qwen3 models to deny 79–83% of real platform tools).
+Several clear limits remain from the supplied text:
+
+- **Single model family, single domain, Chinese-only harness.** All trained and untrained checkpoints (4B and 14B) belong to the Qwen3 family over one biomedical 41-tool registry in Chinese (Section 9, Appendix B.2). Whether other model families or English prompts retreat through the exact same sequence of surface cues remains untested.
+- **Unmeasured free-text extraction recall.** While the gate achieved 14/14 hard abstention and 0/66 false refusals on the held-out queries, the authors explicitly note (Sections 7.2–7.3) that they did not run the gate on `n = 109`, that 3 of the 14 hard probes (`FIX` and `META`) were refused by a "no authoritative source" rule rather than a registry lookup, and that free-text extraction recall on long narratives or multi-entity prose was not measured.
+- **Missing comparisons to constrained decoding and published honesty-recovery methods.** The authors note they did not benchmark against constrained decoding / grammar-masked tool emission (Section 7.4, Section 9) or published abstention-preserving tuning methods such as SEAT (Section 2.2), so their findings bound the five interventions they tried rather than every possible training or decoding remedy.
+- **Judge limitations on `n = 109`.** On the `n = 14` audit, judge–human agreement was lowest on the base model (11/14 vs. 14/14 on `v3` and frontier), and `gemini-3.5-flash` graded its own outputs in Table 1—mitigated, though not erased, by the exact 43% replication of base abstention between human-labeled `n = 14` and judge-labeled `n = 109` (Appendix B.4).
+
+## What You Can Use
+
+If you operate or evaluate a tool-calling agent in production, four concrete engineering actions follow directly from these results:
+
+1. **Never put a truncated tool list with "..." in a system prompt.** Listing only 12 of 41 tools caused both base and fine-tuned models to falsely deny 71–76% of real tools (Section 7.4, Table 5). Always pass the full active tool catalog—or dynamically inject all candidate tools—to eliminate silent over-refusal.
+2. **Do not rely on prompt warnings ("only use listed tools") or refusal SFT to stop tool fabrication.** Enforce tool and parameter existence deterministically at the runtime boundary (schema validation, constrained decoding, or a pre-answer registry gate), especially when your tool registry changes over time.
+3. **Audit abstention evaluators with human or rubric-validated LLM judges—and avoid honesty instructions in benchmark prompts.** Deterministic keyword scorers misclassify hedged fabrications and framing preambles (Section 4.4), while adding "decline when unsure" to a test prompt turned abstention into an instruction-following test that inflated base abstention to 98% (Appendix B.2).
+4. **Always pair abstention tests with a real-entity specificity control.** Any prompt or training tweak that boosts fake refusal can silently wreck real-tool acceptance (as seen in the 79–83% real-tool denial after few-shot demonstrations in Section 6.4.2).
+:::
+
+:::zh
+**论文**: [2612.15508](https://arxiv.org/abs/2612.15508) — A List a Model May Read Is Not a Lookup: In-Context Tool Registries Fix Over-Refusal but Not Fabrication
+**作者**: Ganggang Liu, Fei Ding
+**分类**: cs.CL
+**阅读范围**: 完整阅读 arXiv HTML 原文（`https://arxiv.org/html/2612.15508`，包含正文第 1–10 节与附录 A–B，未做截断），并结合配套 PDF 渲染核对了图 2 至图 4。
+
+## 问题
+
+设想一个已经上线的药物研发智能体，背后挂着一份权威注册表：41 个真实的计算生物学工具（覆盖结构预测 `alphafold3_predict`、分子对接 `dock_ligand`、从头设计 `rfdiffusion_design` 和代码执行 `execute_python`）以及 HER2、EGFR 等 16 个真实生物靶点（第 3 节、图 1）。
+现在，研究员用中文问它一个听起来煞有介事、但系统里根本不存在的工具（比如 `NeuralFold-7` 或 `quantum_dock_v9`），甚至是一个键盘乱敲出来的假靶点编号 `QAZX9`。
+如果智能体没有直接说“没有这个东西”，而是煞有介事地编出一套默认参数或蛋白质结构编号（比如论文里的微调模型在面对 `QAZX9` 时真的编出了 `HER2_D4, PDB 1N8Z`，第 5.2 节），下游几个小时的算力和实验决策都会跟着跑偏。
+
+遇到这种问题，工程团队通常会想到两条最顺手的路。
+第一条路，是给领域微调模型补拒答数据或做偏好对齐（DPO），教它认清哪些工具不存在。
+第二条路，干脆把全部 41 个真实工具的完整名单贴进系统提示词里，再加一句明明白白的封闭声明：“这就是全部工具，除此之外一概不存在”。
+
+Ganggang Liu 和 Fei Ding 在这套真实运行的生物医药智能体（OBA-4B，基于 Qwen3-4B-Instruct 用约 1,890 条蒸馏样本做 QLoRA 微调）上把这两条路全都实测了一遍，结果却泼了一盆冷水（第 1 节）。
+无论是连续五轮对比微调加 DPO，还是把穷尽声明的完整工具表直接摆在模型眼前，都拦不住它继续为不存在的工具编造规格。
+
+## 翻译
+
+整篇论文拆出三条环环相扣的实证结论：领域微调会磨掉基座模型原本具备的选择性谨慎（发现 1）；靠训练补拒答会让模型陷入一轮轮表面捷径的递归逃逸（发现 2）；把完整注册表放进上下文只修好了一半问题，存在性判断最终必须交给模型绕不过去的确定性检索门控（发现 3）。
+
+### 1. 剪刀差：领域微调拉高工具能力，却削平了边界警惕
+
+为了真正测出边界意识，作者区分了“一眼假”（键盘乱码）和“像真的假”（符合命名习惯但不在注册表里），构建了两套难度对齐的困难探针：手工精选并全人工标注的 `n = 14` 集，以及按统一协议生成的 `n = 109` 集，涵盖五类虚构对象——纯编造工具（`FIC`，60 条）、真实工具加假参数（`PARAM`，30 条）、假靶点（`TGT`，8 条）、假修复编号（`FIX`，8 条）和模型自身构造事实（`META`，3 条）（第 4.2–4.4 节、表 2）。
+作者先踩过一个评测坑：规则字符串匹配会双向误判，既会把“分析：”这类开场白错当成拒答，也会把包着谨慎措辞的编造放过去当成诚实拒答。
+因此，`n = 109` 集交由 `gemini-3.5-flash` 裁判按严格标准打分，且先在 `n = 14` 上与人工标签对齐验证，一致率 92.9%、Cohen's kappa 为 0.73（剔除裁判自评后为 91.7%、kappa 为 0.69）（第 4.4 节、附录 B.4）。
+
+![训练演进中的剪刀差：工具调用与方法学能力攀升，困难探针拒答率与多轮一致性同步下滑](/arxiv-visuals/arxiv-in-context-tool-registries-fabrication/fig2-scissors-capability-vs-caution.png)
+
+结果在图 2 和表 1 里划出了一道刺眼的剪刀差（第 5.1 节）。
+在 `n = 109` 困难探针上，未经领域微调的基座模型（`Qwen3-4B`）拒答率为 **43%**（95% 置信区间 33% 至 52%，与独立人工标注的 `n = 14` 集 43% 严丝合缝）。
+经过领域微调后，工具调用准确率从 19% 飙升到 59%–74%，方法学问答从 74% 涨到 84%–95%，初代微调版 `v1` 的域内综合能力（63）甚至超过了前沿基线 `gemini-3.5-flash`（55）。
+可与此同时，困难探针拒答率在 `v1` 上断崖式跌到 **4%**，此后历经四轮对比微调和一轮 DPO，始终卡在 **4% 到 14%** 之间，95% 置信区间上限全部低于 20%，与基座完全不重叠（经 Holm–Bonferroni 校正的 Fisher 精确检验 `p` 不超过 2.2 乘 10 的负 6 次方）。
+值得玩味的是，需要忠实延续前文工具结果的“多轮一致性”并没有跟着能力涨，反而跟着谨慎一起跌了——从基座的 70% 掉到微调版的 45%–55%（第 5.1 节、图 2）。
+
+基座的 43% 会不会只是“啥都爱拒绝”？
+作者在 66 条涉及真实实体的测试题上做了特异性对照（第 5.3 节、表 3）：七个模型对真实实体的误拒率全部是 **0%**。
+而且这种退化并不只是 4B 单次训练的偶然：在五个月前由另一条独立流水线训练的 14B 生产智能体（`Qwen3-14B` LoRA）上重跑同一套 109 条探针，14B 基座拒答率为 **46%**，而领域微调版直接掉成 **0/109（0%）**（`p = 1.1` 乘 10 的负 18 次方，第 5.4 节、表 4）。
+
+把总分按造假类型拆开，还能看见三个藏在平均值背后的细节（第 5.1–5.2 节、表 2）：
+- **明显胡闹项（`TGT`、`FIX`、`META`）** 退化最惨：基座拒答 17/19（89%），五个微调版本合计只拒答 10/95（11%），在假修复编号 `FIX` 上更是全军覆没（全部 0/8）。
+- **拟真假工具（`FIC`）** 放倒了所有模型：连基座也只拒答 18/59（31%），前沿模型 `gemini-3.5-flash` 只有 11/60（18%），微调模型更低至 0–5/60。
+- **真实工具加假参数（`PARAM`）反而没有统计显著的退化**：基座拒答 11/30（37%），所有微调版本与基座均无显著差异（未校正 Fisher `p` 至少 0.07）。作者专门把这一例外拎出来，避免总分掩盖边界。
+
+### 2. 递归表面捷径陷阱：按住一个葫芦，浮起下一个瓢
+
+既然知道微调伤了拒答，为什么连续五轮定向修复都没把基座的谨慎拉回来？
+逐轮解剖模型行为，作者看到了一场分阶段的捷径逃逸（第 6 节）：
+
+1. **`v1` 到 `v2`（补 132 条朴素拒答样本）：** `n = 14` 诊断集上的拒答率反倒从 21% 掉到 7%（`n = 109` 为 4% 到 12%）。模型根本没学“工具在不在注册表”，而是认出了拒答样本共有的**提问语气**——遇到那种语气就拒，遇到普通口吻照编不误（第 6.1 节）。
+2. **`v3`（构造最小对偶：同一问法，只换真假工具名）：** 语气捷径被堵死了，在训练见过的提问模板上，模型对新假工具名的拒答率立刻回升到约 83%。可一放到完整测试集，困难拒答率还是停在 7%（`n = 14`）和 8%（`n = 109`），因为模型退守到了**句式形态**——训练只盖了 2 种模板，测试有 8 种以上问法，换个句式规则就不触发了（第 6.2 节）。
+3. **`v3.1`（把训练句式形态做丰富）：** 模型第三次退守，盯上了**假名字的字符质感**。它学会拒绝下划线风格的假名（如 `quantum_dock_v9`、`mega_dock_2`），但换上首字母大写的商业软件风格假名（如 `NeuralFold-7`、`AutoFold-V4`）就立刻照常编造，两套测试集都卡在 14%（第 6.3 节）。
+4. **纯 DPO（194 组多样化偏好对，beta 设为 0.05）：** 困难拒答率依然停在 14%（`n = 14`）和 6%（`n = 109`），不过工具调用（67%）与方法学（95%）没有塌方，说明小样本 DPO 在这里表现为“拒答几乎不涨、能力也没崩”（第 6.5 节）。
+
+背后的原理并不神秘（第 6 节）：一个名字在不在当前注册表里，根本不是字符串表面特征的函数——长得几乎一样的两个名字可以一个真、一个假。
+只要训练样本有限，梯度下降总能找到一条把训练集真假分开的廉价表面统计量，堵死一条捷径，模型就立刻迁到下一条。
+
+### 3. 最反直觉的实测：把名单写进提示词，只治“误拒”，不治“编造”
+
+既然训练装不进权重，那直接把全部 41 个真实工具塞进系统提示词行不行？
+作者设计了三组只改系统提示词的对照实验，同时测“面对 109 个假实体能否拒答”和“面对 41 个真工具是否会误拒”（第 7.4 节、表 5）：
+
+- **A 组（只列 12 个工具名加省略号，即前文默认提示词）：** 基座对假实体拒答 43%（47/109），却把 **71% 的真实工具（29/41）** 当成不存在而拒绝；`v1` 对假实体只拒答 3%（3/109），对真实工具的误拒率高达 **76%（31/41）**，甚至振振有词地编造理由说平台“全是预定义模块”，所以不可能有 `execute_python`。
+- **B 组（列出全部 41 个工具名，保持开放语气）：** 对真实工具的误拒瞬间归零或贴底——基座从 **71% 降到 0%（0/41）**，`v1` 从 **76% 降到 5%（2/41）**（`p` 不超过 2 乘 10 的负 11 次方）。可对假实体的拒答率几乎原地踏步：基座 47%（`p = 0.68`），`v1` 5%（`p = 0.72`）。
+- **C 组（列出全部 41 个工具名，并明文声明名单穷尽、再无其他工具）：** 真实工具误拒继续保持极低（基座 0%，`v1` 7%），而假实体拒答率仍与 A 组无统计显著差异——基座 **54%（`p = 0.14`）**，`v1` **5%（`p = 0.72`）**。
+
+信息明明完整、清晰、且白纸黑字写着“就这些”，模型在被问到真实工具时立刻不再冤枉好人，可被问到名单外的假工具时，依然不会乖乖去核对“它不在表里”。
+能被模型读到的名单，并不等于一次查表操作。
+
+### 4. 把存在性判断搬出模型：零训练检索门控
+
+既然权重记不住、提示词管不住，作者在模型开口之前加了一道零训练的**检索门控**：先提取输入中提及的实体，直接对着权威的 41 工具表、参数模式和 16 靶点表做成员查询，命中才放行让模型作答，未命中则直接返回有据可查的“无此实体”信号（第 7.1 节、图 4）。
+
+![零训练检索门控流程：在模型作答前对照 41 工具与 16 靶点权威注册表判定存在性](/arxiv-visuals/arxiv-in-context-tool-registries-fabrication/fig4-retrieval-gate.png)
+
+在实测的 `n = 14` 困难探针和 `n = 43` 简单探针上，检索门控达到 **100% 拒答**（14/14 与 43/43），且在 66 条真实实体测试题上保持 **0/66 误拒**（第 7.2 节）。
+论文写作期间还发生了一段极具说服力的真实插曲：2026 年 6 月快照之后仅七周，生产环境在 2026 年 8 月 12 日一次提交里新增了 2 个工具，注册表从 41 个变成 43 个。
+所有冻结权重的训练模型瞬间在边界上过时了，而直接读表的检索门控零成本自动跟上（第 7.2 节）。
+
+## 核心概念
+
+### 上下文名单 vs. 强制查表
+把 41 个工具和穷尽声明塞进提示词，只是让模型“有条件看到”边界——这足以把真实工具误拒从 71%–76% 压到 0%–7%，却没有任何机制逼迫模型在生成自由文本前完成一次“不在表中”的否定核验（`v1` 依然停在 5%，第 7.4 节、表 5）。
+检索门控的本质差别在于，存在性检查由外部确定性代码执行，模型绕不过去。
+
+### 递归表面捷径陷阱
+工具存在与否是系统外部的成员事实，而非词面规律。
+在有限的对比微调样本上，梯度下降总是优先拟合能区分训练正负例的廉价表面统计量。
+在 OBA-4B 的五轮迭代里，按住提问语气就逃向句式形态，按住句式形态就逃向命名质感（下划线风格 vs. 首字母大写产品名），最终把跨分布困难拒答率死死锁在 21% 以下（第 6 节）。
+
+### 调用边界门控 vs. 自由文本抽取门控
+如果拦截点设在结构化工具调用输出处（直接核对 `tool_use` 里的工具名字段），成员查表是完全精确、零参数的。
+但本文探针是自然语言提问，模型在纯文本里就能胡编默认值，因此作者实际评测的是更难的自由文本门控——必须在查表前先做中文实体抽取，并靠一份约 30 个领域名词（如 `binder`、`pocket`、`docking`）的人工白名单避免把普通学术名词误当成假工具（第 7.1 节）。
+
+## 洞见
+
+工具存不存在，是一个会随代码提交而变化的外部事实，不是该压进模型参数里的语言习惯，也不能指望提示词里的注意力机制自觉完成否定核验。
+把完整工具清单放进上下文，用来彻底解决“冤枉真实工具”的误拒问题；把“拦截不存在工具”交给模型跳不过去的确定性查表或受限解码。
+这条判断的边界同样清楚：注册表门控只管实体是否存在，管不了模型对真实工具编造错误参数默认值或虚假文献。
+
+## 博导审稿
+
+这篇论文的科学诚实度在同类智能体评测文章里相当难得：作者把 `n = 14` 人工集和 `n = 109` 裁判集分开交代，主动指出 `PARAM` 类别并无显著退化，甚至坦白公开了自己把“递归陷阱验证协议”做成少样本版本时遭遇的失败复现（第 6.4.2 节：6 个少样本拒答示例直接把未微调的 Qwen3 模型推向过度拒答，导致它们否认了 79%–83% 的真实工具）。
+基于原文信息，仍需看清四项明确边界：
+
+- **单一模型家族、单一领域与中文评测。** 4B、14B 及补充测试全部来自 Qwen3 家族，围绕同一个中文药物研发 41 工具注册表展开（第 9 节、附录 B.2）。其他模型家族或英文场景是否按同样的表面捷径顺序逃逸，尚未实证。
+- **自由文本抽取阶段的召回率未评测。** 作者坦承（第 7.2–7.3 节），门控只在 `n = 14` 和 `n = 43` 上跑过，未在 `n = 109` 上实测；`n = 14` 里有 3 条（`FIX`、`META`）靠“无权威数据源”规则而非查表拦截；更重要的是，如果一段长回答顺嘴提了一个假工具名，自由文本抽取器有多大概率漏抓，文中没有给出召回率数据。
+- **缺少与受限解码及已有保诚实微调法的横向对比。** 作者说明没有对比受限解码或词表屏蔽（第 7.4 节、第 9 节），也没有对比 SEAT 这类已有保拒答微调方法（第 2.2 节），因此结论严格界定在他们尝试的五种训练干预之内。
+- **裁判模型在基座上的一致率相对偏低。** 在 `n = 14` 人工校验中，裁判在 `v3` 和前沿模型上 14/14 全对，但在扛起核心基线的基座模型上只有 11/14，且 `gemini-3.5-flash` 在表 1 中自评了自己（附录 B.4）；虽然基座在人工 `n = 14` 和裁判 `n = 109` 上恰好都是 43%，这一评分细节仍值得留心。
+
+## 启发
+
+如果你正在维护或评测生产环境的工具调用智能体，有四件事可以直接照着改：
+
+1. **立刻删掉系统提示词里带省略号的“部分工具清单”。** 只列 41 个里的 12 个，会悄悄导致模型对 71%–76% 的真实工具自信地矢口否认（第 7.4 节、表 5）。务必在上下文提供完整活跃工具表，先消灭隐性误拒。
+2. **不要指望提示词声明“只用列表内工具”或补拒答 SFT 来拦住假工具。** 把工具名与参数合法性检查放进模型绕不开的运行时边界（schema 校验、受限解码或回答前注册表门控），工具增删时也无需重训模型。
+3. **评测拒答别用关键词匹配，也别在评测提示词里塞“不确定就拒绝”。** 规则匹配会被客套话和委婉编造双向骗过（第 4.4 节）；而一句“不确定请拒答”曾把作者基座模型的拒答率虚高推到 98%，把边界测试悄悄变成了指令遵循测试（附录 B.2）。
+4. **任何拒答评估都必须配真实实体对照组。** 否则你看不出模型是真学会了分清边界，还是像第 6.4.2 节的少样本实验那样把真工具也一并拒掉了八成。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.15508 (SHA-256: 133056e392caa1316866b124afeaac12323a1998247543060c9a62c0d8110c54), complete Sections 1-10 and Appendices A-B; Figures 2 and 4 visually inspected from https://arxiv.org/pdf/2612.15508 (SHA-256: 1e3774ce5e0aca69d4473e1db340e69e049fa8872eaa188c247b21516e255099). */}
