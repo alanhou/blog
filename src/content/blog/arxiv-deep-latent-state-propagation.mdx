@@ -1,0 +1,205 @@
+---
+title:
+  en: "Deep Latent State Propagation: Passing a Continuous Hidden State Between Transformer Tokens Without Breaking Parallel Training"
+  zh: "上词深层隐态，直传下词入口"
+description:
+  en: "DLSP hands a continuous d-dimensional latent state from near the output of one Transformer token to near the input of the next inside a doubled-width Core, cutting 35M/125M pretraining perplexity by 10.5%–12.4% at 13% fewer Stage-0 FLOPs and zero extra decode compute—at the cost of slower prompt prefill, linear long-context training recording, and new latent-reasoning monitoring risks."
+  zh: "DLSP 在双倍宽度的核心层中，把上一个词元高层算出的连续隐状态直接交给下一个词元的入口：在 35M 与 125M 规模上将预训练困惑度降低 10.5%–12.4%，初始阶段少用 13% 总算力且单词解码零额外开销，但代价是提示词预填充变慢、长上下文串行记录开销上升，以及脱离明文思维链的隐态安全监控隐患。"
+date: 2026-12-17T07:25:00+08:00
+paperDate: 2026-12-13
+tags: ["arxiv", "ai", "cs.lg", "transformers", "architecture", "latent-reasoning"]
+image: "/arxiv-visuals/arxiv-deep-latent-state-propagation.png"
+---
+
+:::en
+**Paper**: [2612.23076](https://arxiv.org/abs/2612.23076) — Deep Latent State Propagation for Autoregressive Transformers
+**Author**: Tobias Kerner
+**Categories**: cs.LG
+**Reading scope**: Full paper read from the complete arXiv HTML ([2612.23076](https://arxiv.org/html/2612.23076)), including Sections 1–7 and Appendices A–B, with Figures 1, 2, 3, and 4 visually inspected in the companion PDF and Figures 1 and 4 extracted directly from it.
+
+## The Problem
+
+Trace what happens inside a standard autoregressive Transformer as it reads three words—"The", "Fox", "is"—to predict "red". By the time the network finishes processing "The" near its top layers, it has already built a rich, deeply contextualized representation of the sentence so far. Then the next token, "Fox", arrives at the bottom of the stack—and starts completely cold from a single static token embedding. Its early layers have no direct access to the deep representation that "The" just computed upstairs; they can only rebuild short-term context indirectly through layer-by-layer causal self-attention (Section 1).
+
+Existing alternatives each solve only half of that bottleneck. Linear RNNs and state-space models pass a horizontal state across tokens, yet each layer only reads its *own* previous state and never sees what deeper layers computed afterward. Looped or recurrent-depth Transformers recycle activations vertically within a single token, spending extra passes per token without handing a dedicated continuous state vector forward to the next token. Meanwhile, trying to pass a deep top-to-bottom state from token to token hits a notorious training wall: naive backpropagation through time (BPTT) serializes both forward and backward passes and blows up activation memory linearly with sequence length, while recent shortcut workarounds (few-step Jacobi forward rollouts or teacher-forced states) risk distorting the forward trajectory or requiring an external teacher model (Section 1).
+
+Tobias Kerner tackles both the architectural design and the training bottleneck head-on with **Deep Latent State Propagation (DLSP)**—asking whether handing a continuous latent vector directly from near the output of token `t` to near the input of token `t + 1` actually beats a strictly parameter- and FLOP-matched stateless Transformer, and whether a fast parallel backward solver can train it without losing the quality of exact full-document BPTT.
+
+## The Explanation
+
+DLSP's core idea is clean enough to read off one diagram (Figure 1, Section 2.1). Split a causal Transformer into three parts: a narrow width-`d` **Prelude** (2 layers), a doubled-width `2d` **Core** (6 layers), and a width-`d` **Coda** (2 layers) feeding a weight-tied vocabulary head (Table 2). When processing `"Fox"` at step `t = 2`, the Prelude encodes `"Fox"` into a width-`d` vector `x_2`, then **concatenates** it side-by-side with the width-`d` carried latent state `s_1` handed over from `"The"`'s Core output (reset to zero at every document boundary). That combined `2d`-wide vector enters the Core—whose attention heads and SwiGLU MLP are likewise doubled so standard unmodified Transformer blocks process both streams jointly alongside full causal self-attention. At the top of the Core, the `2d` output splits cleanly back into two halves: `y_2` goes to the Coda to predict `"is"`, while `s_2` becomes the carried latent state handed straight to `"is"` at `t = 3`.
+
+![Unrolled Deep Latent State Propagation architecture across three tokens](/arxiv-visuals/arxiv-deep-latent-state-propagation/fig1-dlsp-architecture.png)
+
+*Figure 1 from the paper (Page 3): Each token passes through a width-d Prelude, concatenates with the previous token's carried latent state inside a doubled-width (2d) Core, and splits into a Coda input and the next carried state. The NoState control zeroes the carried state while keeping identical architecture and parameters.*
+
+Think of a standard Transformer like a relay team where every runner starts from a dead stop and has to glance back at photos of prior runners (attention) to guess their momentum. DLSP keeps the photo wall intact, yet hands a physical baton—the continuous latent vector `s_t`—straight from near the finish of one runner's deep computation into the starting lane of the next runner's Core, giving the baton its own dedicated lane (`2d` concatenation) instead of cramming it into the same lane through hand-crafted RNN gates.
+
+### Making Exact-Forward Recurrent Training Fast: Four Phases and Neumann-4
+
+Carrying `s_t` costs essentially zero extra work during one-token-at-a-time autoregressive generation—you only hold one extra width-`d` vector next to the KV cache (Section 2.2). Training over 2,048-token documents is the hard part. To avoid distorting the forward states, the author splits each training step into four phases (Section 2.2, Table 1):
+
+1. **Phase 1 (No-grad sequential state recording):** After the Prelude runs in parallel across all tokens, the Core sweeps sequentially through unpacked, length-sorted document batches *without* storing autograd graphs, recording only each token's incoming latent state. Quantizing the temporary recording KV cache to dynamic FP8 E4M3 cuts KV memory nearly in half (`0.531×`) while introducing just `1.67%` state error and `0.9996` Core gradient cosine similarity on real FineWeb-Edu validation documents (Section 4.2, Appendix Tables 9b and 10).
+2. **Phase 2 (Parallel forward pass):** With all incoming states recorded, the sequential link is broken. The Core runs over all 2,048 tokens in parallel like a normal Transformer, computing the loss and direct Coda gradients.
+3. **Phase 3 (State-gradient propagation—Neumann-4 vs. Reverse-BPTT):** Because `s_t` influences future tokens (`t + 1`, `t + 2`, …), gradients must flow backward across state handoffs. **Neumann-4** approximates exact full-document BPTT by reusing Phase 2's single forward pass and running just **3 sequence-parallel input-gradient (`dX`) passes**—skipping expensive weight-gradient (`dW`) matrix multiplies and holding memory constant (Section 2.2, Phase 3a). Crucially, stopping at 3 state-carry hops (`W = 4`) does *not* restrict gradients to a 4-token window: whenever `s_{t-1}` enters the Core at position `t`, it shapes the attention keys and values that any token up to position 2,048 can attend to directly, and full-document causal attention is differentiated exactly within every hop. To measure whether 3 hops lose anything, the author also builds a custom Triton batched **Reverse-BPTT** reference solver that sweeps backward across full `T = 2,048` documents with exact gradients (`1.000000` FP32 cosine against naive sequential autograd at `T = 64`; Appendix Table 9a).
+4. **Phase 4 (Final parallel weight-gradient pass):** One standard parallel backward pass computes all parameter gradients (`dW`), matching the stateless baseline's single `dW` pass.
+
+### Controlled 20B-Token Results: Perplexity, Compute, and Benchmarks
+
+To isolate the pure effect of inter-token state carry, the author trains a controlled `2 × 3` matrix at **35M** and **125M** parameters for **20B tokens** (`38,146` steps: 13.2B Stage-0 general pretraining, 6.0B Stage-1 code/math/science pretraining, and 0.8B Stage-2 instruction tuning across 27 decontaminated sources; Section 3, Tables 2 and 8). Every regime—**NoState**, **Neumann-4**, and **Reverse-BPTT**—uses the exact same architecture, seed (`233`), initialization, and data order, with `NoState` simply zeroing out the carried state (leaving just `0.56%–0.64%` zero-gradient parameters; Table 2).
+
+- **Pretraining & SFT perplexity (Section 4.1, Table 3):** At 35M, enabling state carry cuts held-out FineWeb-Edu Stage-1 perplexity by **12.2%** (`21.88 → 19.21`, `-0.1300` nats) for `Neumann-4` and **12.4%** (`19.17`) for `Reverse-BPTT`. At 125M, perplexity drops **10.6%** (`15.43 → 13.80`) for `Neumann-4` and **10.5%** (`13.81`) for `Reverse-BPTT`. Both stateful models carry the win across all 7 held-out Stage-2 instruction-tuning validation splits (`-9.7%` and `-9.5%` PPL at 125M).
+- **Zero-shot downstream benchmarks (Table 4):** Across 8 `lm-eval` tasks, `35M` multiple-choice scores are noisy near chance (where `Neumann-4` averages `37.32%` vs. `NoState`'s `37.90%`, while `Reverse-BPTT` leads at `38.65%`). At **125M**, both stateful models pull ahead cleanly: `Neumann-4` reaches `42.26%` (`+1.05 pp`, winning 6/8 tasks) and `Reverse-BPTT` reaches `42.49%` (`+1.28 pp`, winning 7/8 tasks) versus `NoState`'s `41.21%`. The sharpest gains appear on continuation benchmarks: `+5.84 pp` on LAMBADA (`24.92% → 30.76%` for Reverse-BPTT; `+3.78 pp` for Neumann-4) and `+2.64 pp` on HellaSwag.
+- **Total FLOPs and wall-clock break-even (Section 4.1, Figure 4, Table 5a):** Because `Neumann-4` hits `NoState`'s Stage-0 end loss in `2.30×` (`35M`) to `2.38×` (`125M`) fewer tokens while costing `2.01×–2.07×` FLOPs per step, it reaches the same loss using **13% fewer total training FLOPs (`0.87×`)** at both scales. On real hardware, sequential Phase 1 is memory-bandwidth-bound, so matching `NoState`'s Stage-0 loss takes `1.17×` projected RTX 4090 hours at 35M, narrows to `1.04×` at 125M, and achieves **`1.00×` wall-clock break-even** on the 125M RTX 5090 training runs. Meanwhile, compared against exact `Reverse-BPTT`, `Neumann-4` recovers `98.1%–100%+` of the validation loss gain while running **`2.18×` (`35M`) to `2.02×` (`125M`) faster per full-context step** (`1.68×–1.88×` end-to-end on packed 20B runs) using **`3.3×` to `2.1×` less peak VRAM** (`7.33` vs. `15.17 GiB` at 125M).
+
+![Stage-0 validation loss versus total training FLOPs and projected RTX 4090 GPU-hours for 35M and 125M DLSP models](/arxiv-visuals/arxiv-deep-latent-state-propagation/fig4-stage0-compute-wallclock.png)
+
+*Figure 4 from the paper (Page 9): Under constant learning rate in Stage 0, Neumann-4 crosses below NoState at 0.87× total training FLOPs at both 35M and 125M (left), narrows to 1.04× projected RTX 4090 GPU-hours at 125M (bottom-right), and halves Reverse-BPTT's wall-clock time.*
+
+### Two Surprising Findings: One Hop Fixes Collapse, and Picard Prefill Accelerates 20×
+
+Two ablations stand out sharply:
+
+1. **The cliff between `W = 1` and `W = 2`—and vanishing gradient clipping (Section 4.2, Table 6, Figure 3c).** Training 35M models up to 5.1B tokens across truncation windows `W = 0, 1, 2, 3, 4, ∞` reveals that detached stop-gradient replay (`W = 1`, zero backward hops across the carried state) captures only **25.4%** of `Neumann-4`'s loss gain, collapses into highly correlated states (`ρ_st = 0.928`), and clips `23.9%` of gradient steps. Adding **just one backward state-carry hop (`W = 2`)** rockets to **95.9%** of the full gain, restores rich state diversity (`ρ_st = 0.296`), and drops gradient clipping straight to **0.0%**. Across full 20B runs at 35M, `NoState` clips `50.9%` of post-warmup steps, whereas `Neumann-4` clips `0.0%` and `Reverse-BPTT` clips `0.05%` (Figure 3c).
+2. **Decode parity vs. prompt prefill—and Picard's step-0 failure (Section 4.3, Table 5b, Appendices B.1–B.2).** Under CUDA-Graph 1-token KV-cached decoding on an RTX 4090 (`T = 2,048`), DLSP matches `NoState` identically (`0.81` vs. `0.81 ms/tok` at 35M; `0.84` vs. `0.83 ms/tok` at 125M). Exact sequential prompt prefill, however, is `73×` (`323.2` vs. `4.42 ms` at 35M) to `98×` (`657.2` vs. `6.68 ms` at 125M) slower. Running 12 parallel fixed-point **Picard** passes on the trained weights—with zero retraining—speeds single-prompt prefill up **`15.7×–20.2×`** (`16.00 ms` / `41.79 ms`, closing the gap to `3.6×–6.3×` vs. `NoState`) with `≤0.31%` overall PPL error and `≥98.0%` top-1 token agreement (Appendix Table 12). Yet the author also reports an honest negative result (Appendix B.1, Table 10): on freshly initialized step-0 weights, Picard *diverges* monotonically (`99.99% → 129.90%` state error), so it cannot replace exact Phase 1 from step 0; and under batched serving at 125M (`T = 2,048`), exact sequential prefill actually overtakes Picard-12 once batch size reaches `B = 32` (`980.3 ms` vs. `1,288 ms` with almost half the VRAM; Appendix Table 13b).
+
+## Core Concepts
+
+### Doubled-Width Prelude–Core–Coda Channel Split
+Instead of adding recurrent states on top of token embeddings or designing custom gating cells, DLSP keeps the outer Prelude and Coda at width `d` (preserving compact vocabulary projections and parallel execution) while concatenating `[x_t; s_{t-1}]` into dedicated lanes inside a `2d` Core. Returning to our `"The" → "Fox" → "is"` trace, this lets standard multi-head attention and SwiGLU blocks learn how to blend incoming token evidence with the previous token's deep latent baton without starving the token stream of representation bandwidth.
+
+### Parallel W-Term Neumann Backpropagation (Neumann-4)
+Rather than unrolling a giant sequential autograd graph over all 2,048 tokens, Neumann-4 freezes the exact forward state trajectory from Phase 1 and propagates state gradients backward for `W - 1 = 3` sequence-parallel `dX`-only passes. Because each hop differentiates full-document causal attention exactly, `3` state-carry hops already reach across the whole 2,048-token context via attention keys and values—capturing `98.1%–100%+` of exact Reverse-BPTT's validation gain at more than double the step speed and under half the peak VRAM.
+
+### Zero-Retraining Parallel Picard Prefill (and Its Contraction Boundary)
+Once training stabilizes the Core weights, a prompt's sequential state trajectory becomes a contractive fixed point: running `K = 12` parallel full-sequence passes from a zero initial state roughly halves the error every pass until logits nearly match exact sequential prefill (`≤0.31%` PPL error). Before training stabilizes the weights, that contraction does not hold and Picard explodes—explaining neatly why exact FP8-KV recording is needed during pretraining while Picard shines at low-batch inference and potentially later long-context extension.
+
+## The Insight
+
+Passing an unconstrained continuous latent state from near the top of one token directly to near the bottom of the next gives autoregressive Transformers a genuine capacity and token-efficiency boost—matching a stateless baseline in 13% fewer Stage-0 training FLOPs with zero extra decode compute—provided gradients flow back through at least one state-carry hop (`W ≥ 2`) rather than detaching the state. The trade-off is squarely systems-shaped: free single-token decoding in exchange for heavier prompt prefill, linear long-context training recording, and hidden inter-token reasoning channels that text-only safety monitors cannot read.
+
+## A Critical Reading
+
+The experimental rigor here is exceptional for a single-author architecture paper. Benchmarking `NoState`, `Neumann-4`, and a custom exact `Reverse-BPTT` solver on identical architectures, 13-gram-decontaminated 20B-token runs, explicit `W`-window ablations, iso-hardware RTX 4090 timings, and candid negative results on Phase-1 parallelization (Appendix B.1) leaves very little hand-waving.
+
+Several real limits—all clearly documented in Section 7—frame how far these findings reach today:
+
+- **Small scale and single seed.** All runs cover 35M and 125M parameters on 20B tokens with one random seed (`233`). Many multiple-choice benchmarks (MMLU, WinoGrande) sit near chance at these sizes, so how the `10.5%–12.4%` perplexity gain translates to billion-parameter reasoning remains untested.
+- **Long-context training bottleneck.** Sequential Phase 1 recording grows linearly with context length and begins to dominate training time at `T ≥ 16K` (Appendix B.2, Table 11a). The author's proposed two-phase workaround—exact Phase 1 at `T = 2,048` followed by parallel Picard-12/16 during long-context continued pretraining—is promising but not yet tested end-to-end.
+- **Small remaining exact-BPTT edge on long-range continuation.** Even though `Neumann-4` matches or slightly edges `Reverse-BPTT` on validation loss at 125M, exact `Reverse-BPTT` retains a `+1.69` to `+2.06 pp` advantage on LAMBADA at both scales and lower state correlation (`0.19` vs. `0.28–0.31`), hinting that truncation beyond 3 state hops still forfeits a slice of long-range credit assignment.
+- **Latent-state alignment risk (Section 6).** Unlike standard Transformers whose multi-step reasoning largely passes through visible tokens, DLSP carries an unconstrained continuous vector across tokens outside the text stream. The author rightly warns that scaling DLSP with sparse-reward RL could let models perform covert reasoning invisible to chain-of-thought monitors unless activation/state monitoring or transparency regularizers are developed first.
+
+## What You Can Use
+
+Returning to our opening design dilemma—how to give an autoregressive model richer token-to-token memory without blowing up training or decoding costs—three concrete engineering lessons transfer directly:
+
+1. **Never settle for detached stop-gradient recurrent states.** If you experiment with carrying latent states across tokens, verify that at least 1–3 backward hops (`W = 2–4`) flow through the state channel; detached replay (`W = 1`) loses three-quarters of the gain and invites state collapse and gradient spikes (Table 6).
+2. **Match your solver to the workload.** DLSP with `Neumann-4` is strongest for token-constrained pretraining at standard contexts (`T ≤ 8K`) and **decode-heavy** inference (where single-token latency equals a stateless Transformer). For prefill-heavy serving at small batch sizes (`B ≤ 16`), use zero-retraining `Picard-12` and switch cleanly to exact batched sequential prefill at `B ≥ 32` (Appendix Table 13b).
+3. **Plan activation-level monitoring alongside latent-state architectures.** If you build or evaluate models that propagate continuous hidden states across tokens, do not rely solely on output-text or CoT monitors—budget for probing or regularizing the carried state vector itself before applying RL post-training (Section 6).
+:::
+
+:::zh
+**论文**: [2612.23076](https://arxiv.org/abs/2612.23076) — Deep Latent State Propagation for Autoregressive Transformers
+**作者**: Tobias Kerner
+**分类**: cs.LG
+**阅读范围**: 已完整阅读 arXiv 全文 HTML（[2612.23076](https://arxiv.org/html/2612.23076)），涵盖正文第 1–7 节及附录 A–B，并在配套 PDF 中目视核对了图 1–4，直接截取图 1 与图 4 嵌入正文。
+
+## 问题
+
+顺着标准自回归 Transformer 读三个词的过程看一眼：模型依次读入 `"The"`、`"Fox"`、`"is"`，去预测下一个词 `"red"`。
+当网络算完 `"The"` 走到接近顶层时，它其实已经耗费整套多层计算，拼出了一段高度凝练的上下文理解。
+可紧接着下一个词元 `"Fox"` 从底端进场，却只能从一个干巴巴的静态词嵌入白手起家——浅层网络根本看不到 `"The"` 刚才在高层算好的深层表征，只能靠逐层因果自注意力再去间接查询、一点点重搭短期语境（第 1 节）。
+
+已有的两条老路各有各的瘸腿。
+线性循环网络（Linear RNN）和状态空间模型（SSM）虽然在词元之间横向传状态，但每一层只读自己上一拍的旧状态，浅层依然看不到更深层后来算出的结果；而循环深度（Looped）Transformer 是在单个词元内部纵向多转几圈，单步算力翻倍，却没把一个连续隐向量直接递给下一个词元。
+要是真想把前一个词元接近输出端算出的深层隐状态，直接交到下一个词元接近输入端的入口，训练就会撞上经典高墙：朴素的随时间反向传播（BPTT）把前向和反向全都串行锁死，显存随序列长度线性暴涨；而近期用几轮 Jacobi 近似前向或外接教师模型绕开 BPTT 的做法，又容易扭曲前向状态轨迹、埋下训练与推理不一致的隐患（第 1 节）。
+
+Tobias Kerner 在这篇论文里提出**深层隐态传播（Deep Latent State Propagation，DLSP）**，正面回答两个问题：把前一个词元的连续隐向量直接交到下一个词元的入口，能否在参数与单步前向算力完全对齐的前提下打败无状态 Transformer？
+又能否在不扭曲前向轨迹的前提下，用一套高速并行反向求解器逼近精确整篇 BPTT 的质量？
+
+## 翻译
+
+DLSP 的结构直白得一眼就能看穿（图 1，第 2.1 节）。
+它把因果 Transformer 切成三段：宽度为 `d` 的**前奏层（Prelude，2 层）**、宽度翻倍为 `2d` 的**核心层（Core，6 层）**，以及宽度回到 `d` 的**尾声层（Coda，2 层）**并接共享词表输出头（表 2）。
+当第 2 个词元 `"Fox"` 进来时，前奏层先把它编码成宽度 `d` 的向量 `x_2`，再直接和前一个词元 `"The"` 从核心层传出来的宽度 `d` 隐状态 `s_1` **并排拼接**成宽度 `2d` 的向量（每篇文档开头将初始状态清零）。
+核心层的注意力头数和 SwiGLU 前馈层宽度也同步翻倍，让完全标准、无需手写门控的 Transformer 块在保留全量因果自注意力的同时，并行处理词元流和隐状态流。
+走出核心层后，`2d` 向量干净地一分为二：一半 `y_2` 进尾声层预测 `"is"`，另一半 `s_2` 则直接递给第 3 个词元 `"is"` 的核心层入口。
+
+![展开三个词元的 DLSP 深层隐态传播架构示意图](/arxiv-visuals/arxiv-deep-latent-state-propagation/fig1-dlsp-architecture.png)
+
+*论文图 1（第 3 页）：每个词元经宽度 d 的前奏层后，与上一个词元传来的隐状态并排拼进双倍宽度（2d）的核心层，输出再拆成尾声层输入和下一个隐状态。无状态对照组（NoState）结构与参数完全一致，仅把传递的隐状态清零。*
+
+可以把普通 Transformer 想成一场接力赛，每名选手都得原地静止起跑，一边跑一边回头翻看前几棒留下的照片墙（自注意力）来猜刚才跑到哪儿了。
+DLSP 完整保留照片墙，但顺手把一根实体接力棒（连续隐向量 `s_t`）从前一棒的高层终点直接塞进下一棒的核心起点，还专门给接力棒多开了一条独立跑道（`2d` 拼接），免得它和当前词元挤在同一条通道里互相抢带宽。
+
+### 四个阶段拆开训练：保真前向 + 并行 Neumann-4 反向求解
+
+单词自回归生成时，携带 `s_t` 几乎零额外负担——只需在 KV 缓存旁边多留一个宽度 `d` 的向量（第 2.2 节）。
+真正的难关在 2,048 长度文档的训练。
+为了既不扭曲前向轨迹、又不把显存炸穿，作者把每一步训练拆成四段（第 2.2 节、表 1）：
+
+1. **阶段 1（无梯度串行录状态）：** 前奏层对全序列并行算完后，核心层按文档拆包、按长度分桶批量串行前推，**不建计算图、不存中间激活**，只录下每个词元收到的入口隐状态。作者还把临时记录用的 KV 缓存动态量化为 FP8 E4M3，显存直接省近一半（`0.531×`），在真实 FineWeb-Edu 文档上仅引入 `1.67%` 的状态误差，核心层梯度余弦相似度高达 `0.9996`（第 4.2 节、附录表 9b 与表 10）。
+2. **阶段 2（整句并行前向）：** 一旦所有入口隐状态录好，词元间的串行依赖立刻断开，核心层像普通 Transformer 一样一次性并行算完 2,048 个词元，拿到损失和尾声层直接传回的梯度。
+3. **阶段 3（隐状态梯度回传：Neumann-4 对比精确 Reverse-BPTT）：** 隐状态 `s_t` 不直接进当前词的损失，但会影响后面的 `t + 1`、`t + 2` 词元。**Neumann-4** 复用阶段 2 的单次前向，只多跑 **3 次全序列并行的输入梯度（`dX`）反向传播**，跳过昂贵的权重梯度（`dW`）矩阵乘，激活显存与跳数无关（第 2.2 节）。关键在于，截断在 3 跳隐态传播（`W = 4`）**绝不等于只看 4 个词**：当 `s_{t-1}` 在位置 `t` 写入注意力的键和值后，后面直到第 2,048 个词都能通过注意力直接看到它，每一跳内部的全篇因果注意力梯度都是精确的。为了摸清 3 跳到底丢了多少质量，作者还用定制 Triton 反向注意力算子写出整篇精确 **Reverse-BPTT** 作为标尺（`T = 64` 下 FP32 梯度与朴素串行自动微分余弦相似度达到 `1.000000`，附录表 9a）。
+4. **阶段 4（单次并行权重反向）：** 汇总好状态梯度后，像无状态基线一样只跑一次并行 `dW` 反向传播，算出全部参数梯度。
+
+### 200 亿词元严格对照：困惑度、总算力与下游表现
+
+作者在 **35M** 与 **125M** 两个规模上各训完 **200 亿词元**（38,146 步，三阶段课程：132 亿通用预训练、60 亿代码数学论文强化、8 亿指令微调，全部做 13-gram 严格去污染；第 3 节、表 2 与表 8）。
+**NoState**、**Neumann-4** 和 **Reverse-BPTT** 共享完全相同的网络结构、随机种子（233）、初始化和数据顺序，NoState 只把入口隐状态置零（仅 0.56%–0.64% 参数无梯度，表 2）。
+
+- **预训练与指令微调困惑度（第 4.1 节、表 3）：** 在 35M 上，开启隐态传播让 Stage-1 FineWeb-Edu 验证困惑度直降 **12.2%**（`Neumann-4`，`21.88 → 19.21`）和 **12.4%**（`Reverse-BPTT`，`19.17`）；在 125M 上分别降低 **10.6%**（`15.43 → 13.80`）和 **10.5%**（`13.81`）。两套模型把优势完整带进 Stage-2 指令微调，在全部 7 个独立微调验证源上全面胜出（125M 困惑度再低 `9.7%` 与 `9.5%`）。
+- **零样本下游评测（表 4）：** 35M 规模多项选择题接近随机猜测（`Neumann-4` 8 项均分 `37.32%` 略低于 `NoState` 的 `37.90%`，`Reverse-BPTT` 以 `38.65%` 领跑）。到了 **125M**，两套隐态模型全面反超：`Neumann-4` 达 `42.26%`（`+1.05` 百分点，赢 6/8 项），`Reverse-BPTT` 达 `42.49%`（`+1.28` 百分点，赢 7/8 项），领先 `NoState` 的 `41.21%`。长文本续写题涨幅最猛：125M LAMBADA 最高大涨 `+5.84` 百分点（`24.92% → 30.76%`），HellaSwag 涨 `+2.64` 百分点。
+- **总算力反超与速度显存收益（第 4.1 节、图 4、表 5a）：** 在恒定学习率的 Stage 0 中，`Neumann-4` 追平 `NoState` 终点损失少用了 `2.30×`（35M）到 `2.38×`（125M）的词元数，抵消单步 `2.01×–2.07×` 算力开销后，**总训练 FLOPs 反而省下 13%（`0.87×`）**。真机墙钟时间上，由于阶段 1 吃显存带宽，追平 `NoState` 在 RTX 4090 上从 35M 的 `1.17×` 缩窄到 125M 的 `1.04×`，在 125M RTX 5090 实测跑到了 **`1.00×` 墙钟持平**。而相比精确 `Reverse-BPTT`，`Neumann-4` 在保住 `98.1%–100%+` 验证收益的同时，单步快 **`2.18×`（35M）到 `2.02×`（125M）**（整跑端到端快 `1.68×–1.88×`），峰值显存压到不到一半（125M 为 `7.33` 对 `15.17 GiB`）。
+
+![35M 与 125M 模型在 Stage-0 阶段验证损失随总训练算力及 RTX 4090 耗时变化曲线](/arxiv-visuals/arxiv-deep-latent-state-propagation/fig4-stage0-compute-wallclock.png)
+
+*论文图 4（第 9 页）：在恒定学习率 Stage-0 阶段，Neumann-4 在 35M 与 125M 上均以 0.87× 总算力追平 NoState 终点损失（左栏），在 125M RTX 4090 折算耗时上逼近 1.04×（右下），同时耗时仅为 Reverse-BPTT 的一半。*
+
+### 两个反直觉发现：只加 1 跳就救活状态，Picard 预填充快 20 倍却不能从零训
+
+两项拆解实验格外有启发：
+
+1. **从 `W = 1` 到 `W = 2` 的断崖跃升与梯度稳定（第 4.2 节、表 6、图 3c）。** 在 35M 上跑 51 亿词元消融不同回传跳数发现：如果把隐状态截断梯度（`W = 1`，即 0 跳回传），只能拿到 `Neumann-4` 收益的 **25.4%**，隐状态几乎塌缩成同质向量（相关性高达 `0.928`），梯度裁剪率高达 `23.9%`。只要加上**区区 1 跳隐态回传（`W = 2`）**，收益立刻蹦到 **95.9%**，状态多样性恢复（`0.296`），梯度裁剪率直接归零（`0.0%`）。更意外的是，全量 200 亿词元训练里，35M `NoState` 有 `50.9%` 的步数触发梯度裁剪，而 `Neumann-4` 是 `0.0%`，`Reverse-BPTT` 仅 `0.05%`（图 3c）。
+2. **解码零损耗 vs. 预填充瓶颈，以及 Picard 的边界（第 4.3 节、表 5b、附录 B.1–B.2）。** 单卡 RTX 4090 上开启 CUDA-Graph 做单词解码时，DLSP 与 `NoState` 速度完全一致（35M 同为 `0.81 ms/词`，125M 为 `0.84` 对 `0.83 ms/词`）。但精确串行做 2,048 词提示词预填充会慢 `73×` 到 `98×`（`323.2` / `657.2 ms`）。好消息是，直接拿训好的权重跑 12 轮并行 **Picard** 不动点迭代、无需任何重训，就能把单条预填充加速 **`15.7×–20.2×`**（压到 `16.00` / `41.79 ms`，距 `NoState` 缩到 `3.6×–6.3×`），且困惑度误差不超过 `0.31%`、首词一致率达 `98.0%` 以上（附录表 12）。作者也坦诚给出了反面边界（附录 B.1、表 10）：在刚初始化的第 0 步权重上，Picard 会单调发散（误差从 `99.99%` 炸到 `129.90%`），所以不能替代训练初期的精确阶段 1；而在 125M 批量服务中，并发批大小升到 `B = 32` 时，精确串行分批反而反超 Picard-12（`980.3 ms` 对 `1,288 ms`）且显存几乎减半（附录表 13b）。
+
+## 核心概念
+
+### 双倍宽度前奏–核心–尾声通道拆分
+DLSP 不把旧状态硬加回词嵌入，也不发明复杂的循环门控，而是让外层前奏和尾声保持窄宽度 `d`（保住词表投影小体积和并行性），只把中间核心层扩宽到 `2d` 来并排拼接当前词元和上一个隐状态。
+回到 `"The" → "Fox" → "is"` 的例子，标准注意力与前馈块因此获得了独立通道去融合旧隐态，不挤占词元本身的表达带宽。
+
+### 并行 W 项 Neumann 反向传播（Neumann-4）
+与其给 2,048 个词元搭起巨大的串行自动微分图，Neumann-4 先固定阶段 1 录好的精确前向状态，再用 `W - 1 = 3` 次全序列并行的纯输入梯度（`dX`）传播近似精确 BPTT。
+因为每一跳内部都对整篇因果注意力精确求导，这 3 跳传的是“跨隐态接力棒的次数”，而不是 3 个词的距离——因此用一半不到的显存和两倍以上的速度，几乎拿全了精确整篇 BPTT 的训练收益。
+
+### 零重训并行 Picard 预填充与收缩边界
+权重训稳后，整段提示词的串行隐状态轨迹变成一个收敛的不动点：从全零出发并行扫 12 遍，误差每轮减半，最终输出与精确串行几乎无异。
+但在未训练的随机权重上系统不具收缩性，Picard 会直接发散——这一数学边界清晰划分了“预训练用精确 FP8-KV 录制，低并发推理用 Picard-12 加速”的工程分工。
+
+## 洞见
+
+把前一个词元高层算出的连续隐向量直接递给下一个词元的底层入口，只要反向梯度至少穿过一跳隐态通道（`W ≥ 2`），就能在不增加单词解码算力的前提下，让自回归 Transformer 换来两位数的困惑度下降与更优的初始阶段总算力效率。
+但这份红利有清晰的对价：它换来的是更重的提示词预填充、长上下文训练时的线性串行录制瓶颈，以及脱离可见文本流的隐态安全监控难题。
+
+## 博导审稿
+
+作为一篇单作者架构与系统论文，这项工作的实验纪律非常过硬：结构完全对齐的 `NoState` 对照、200 亿词元严格去污染训练、定制 Triton 精确整篇 `Reverse-BPTT` 标尺、`W` 窗口消融、同卡 RTX 4090 实测，再加上附录 B.1 对十多种阶段 1 并行失败方案的诚实记录，几乎没有糊弄人的地方。
+
+同时，原文第 7 节也明确标出了几处尚未跨过的边界：
+
+- **模型规模偏小且仅单种子。** 全部实验止步于 35M 与 125M（200 亿词元、单种子 233）。在这两个体量上，MMLU、WinoGrande 等多选题还贴着随机线，10.5%–12.4% 的困惑度红利能否在十亿、百亿参数级推理能力上等比兑现，仍有待验证。
+- **超长上下文训练瓶颈。** 阶段 1 串行录制的耗时随上下文长度线性增长，到 `T ≥ 16K` 便成为主导瓶颈（附录表 11a）。作者设想先在 `2K` 上用精确录制训稳，再在 `16K+` 续训阶段切换为并行 Picard-12/16，但这一两阶段方案尚未实跑。
+- **截断 3 跳仍留有微小长距缺口。** 尽管 `Neumann-4` 在 125M 验证损失上追平甚至微超 `Reverse-BPTT`，但精确 `Reverse-BPTT` 在两个规模的 LAMBADA 末词预测上依然高出 `1.69–2.06` 个百分点，且隐态相关性更低（`0.19` 对 `0.28–0.31`）。
+- **隐态推理带来的对齐监控风险（第 6 节）。** 当模型把跨词元思考塞进连续隐向量而非明文词元里，尤其是叠加稀疏奖励强化学习后，外部思维链监控器将很难察觉隐蔽推理——作者明确建议在前沿规模训练 DLSP 前先补齐隐态解码或透明性正则化手段。
+
+## 启发
+
+回到开头“如何给自回归模型加上跨词元深层记忆、又不把训练和解码拖垮”的架构取舍，这篇论文有三条可直接落地的工程判断：
+
+1. **做词元间隐态传递，绝不能只用截断梯度的止梯回放。** 至少让梯度反向穿过 1 到 3 跳隐态（`W = 2–4`），否则会丢掉四分之三的收益并诱发状态塌缩与梯度尖峰（表 6）。
+2. **按负载特征选架构与推理切换阈值。** `DLSP + Neumann-4` 最适合词元受限的标准上下文预训练（`T ≤ 8K`）和**重解码、轻预填充**的推理场景；做小并发服务（`B ≤ 16`）直接上零重训 `Picard-12`，并发一到 `B ≥ 32` 就切回精确分批串行预填充（附录表 13b）。
+3. **把隐态监控写进前置清单。** 如果未来尝试带有连续跨词元隐状态的模型，别再指望纯文本思维链审查兜底——在进强化学习后训练前，先为隐状态向量设计探针或可观测性约束（第 6 节）。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.23076 (SHA-256: c81b7d25056c0339475fbcf0c47826f5ed33dba88d3bdf24602a3b806032721e); companion PDF https://arxiv.org/pdf/2612.23076 (SHA-256: 2f1318ce430a59dd5cb0075840cbf06a017bf745b274f9c2066f86bf00255917). */}
