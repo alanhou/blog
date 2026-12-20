@@ -1,0 +1,162 @@
+---
+title:
+  en: "Prefix-Cache Thrashing: Why One Traffic Spike Locks SGLang & vLLM at 35× Latency"
+  zh: "前缀缓存抖动为何拖垮推理"
+description:
+  en: "Above cache-disabled throughput, a brief surge locks SGLang and vLLM into permanent KV-cache thrashing with 20.8–35.4× latency; per-replica session caps prevent and recover it."
+  zh: "流量超过无缓存吞吐后，一次短时突发就能把 SGLang 和 vLLM 锁死在零命中抖动中，延迟飙升 20.8–35.4 倍；单副本会话上限可彻底预防与恢复。"
+date: 2026-12-20T11:44:00+08:00
+paperDate: 2026-12-17
+tags: ["arxiv", "ai", "cs.lg", "llm-serving", "kv-cache", "sglang", "vllm", "admission-control"]
+image: "/arxiv-visuals/arxiv-prefix-cache-thrashing-llm-agents.png"
+---
+
+:::en
+
+**Paper:** [Prefix-Cache Thrashing: Stability Limits and Admission Control in LLM Agent Serving](https://arxiv.org/abs/2612.29390)  
+**Authors:** Akshat Valse, Mahdi Samani, Ali Jannesari (Iowa State University)  
+**Categories:** Machine Learning (`cs.LG`), Distributed, Parallel, and Cluster Computing (`cs.DC`), Performance (`cs.PF`)  
+**Reading scope:** Full arXiv HTML and companion PDF (Sections 1–8, Theorems 1–2, Proposition 3, Tables 1–4, Figures 1–3; 191-page monograph with appendices)
+
+## A One-Minute Surge Can Permanently Break Your Serving Cluster
+
+Multi-turn coding and tool-using agents resend their growing conversation history on every turn. Production inference engines like **SGLang** and **vLLM** rely on GPU prefix caching to skip redundant prefill compute—allowing them to serve well above their cache-disabled ("all-miss") throughput.
+
+This paper from Iowa State University uncovers a brutal operational trap: **above the cache-disabled throughput (`λ_ref`), a single one-minute surge of 200 sessions locks both SGLang 0.5.22 and vLLM 0.32.0 into persistent KV-cache thrashing until run end.** Across five single-GPU configurations (Qwen2.5-7B on A100/H200/A40, Llama-3.1-8B, native KV pools), **30 of 30** surge runs collapsed while **30 of 30** matched baselines stayed healthy (Section 3.1, Table 2).
+
+Even spreading those 200 extra sessions smoothly across **10 or 30 minutes** still collapsed **8 of 8** runs on A100 and **8 of 8** on A40. The damage is catastrophic:
+- Median session latency explodes **`≥20.8–35.4×`** over capped runs (e.g., `1,571 s` vs. `58.6 s` at `1.35× λ_ref`).
+- Uncached prefill tokens jump **`9.5–25.9×`**.
+- SLO goodput crashes to **`0.03×`** of baseline (vs. `0.80×` with session capping).
+- On four-GPU TP4 **Qwen2.5-32B**, all **8 of 8** surge runs lost cache hits (5 meeting its strict queue-growth slope rule).
+- Under public diurnal LLM traces simulated at 70% of warm capacity (no synthetic spikes at all), the engine spent **6–72%** of the day collapsed (12–78% native pool) vs. `0.1%` for Poisson traffic—while static capping eliminated collapse across all `12,735` runs.
+
+## Theorem 1: Prefix Hits Cannot Raise the Stability Threshold
+
+The root cause is **working-set eviction amplification**. Once excess concurrent sessions fill the KV pool, active sessions evict each other's cached prefixes *before* follow-up turns return from tool calls. Every hit becomes a full-prefill miss, which lengthens queues, which holds more sessions open, which evicts even more prefixes—locking the engine in a metastable thrashing trap.
+
+In an FCFS/LRU queueing model (Section 4, **Theorem 1**), the authors prove something stark: **no matter how cheap prefix hits are, they cannot shift the stability threshold above all-miss capacity `λ_c = μ* · λ_miss`.**
+- Below `λ_c`, queues empty infinitely often and follow-ups keep hitting.
+- Above `λ_c`, after a sufficiently deep backlog forms, *every* newly sent follow-up misses permanently almost surely and queues grow at least linearly.
+- Why? By LRU's stack property, if `150` other sessions with `≥2,000`-token prompts sit ahead in line on a `300k`-token pool, they mathematically evict your entry before your follow-up is admitted (Eq. 2).
+
+![Post-burst rate-cut outcomes on SGLang and vLLM showing the empirical recovery boundary at 1.0055 times the all-miss rate](/arxiv-visuals/arxiv-prefix-cache-thrashing-llm-agents/fig2-recovery-boundary.png)
+
+Empirical 12-hour post-surge rate cuts on default SGLang (300k pool) confirm the theorem to two decimal places (Section 3.2, Figure 2):
+- Cuts to `≤0.80× λ_ref` restored hits across all synthetic runs (`0/3` within `8,700 s` at `0.85×`).
+- Fine cuts localized the recovery boundary to **`1.0055× λ_ref`** (`95% CI [0.9709, 1.0371]`), matching measured deep-queue speed **`1.019× λ_ref`** within `0.014×`.
+- Near threshold, draining is agonizingly slow: at `0.95× λ_ref`, `6/6` runs showed negative queue drift, yet only `1/6` recovered hits inside 12 hours.
+
+## What Actually Works (and What Makes Clusters Worse)
+
+The authors benchmark 10 admission and KV-cache policies at `1.65× λ_ref` under a 200-session surge (Section 3.3, Table 3):
+
+| Policy | Rejected | Waited (median) | On-Time Goodput (140s) | p95 First Reply | Kept High-Hit? |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| No burst (reference) | `0.0%` | `0.0%` (`0 s`) | `575.0` | `1.88 s` | Yes |
+| **Shed at `n=20`** | `24.6%` | `0.0%` (`0 s`) | **`584.5`** | **`1.93 s`** | **Yes (4/4)** |
+| **Shed on latency** | `26.2%` | `0.0%` (`0 s`) | `508.5` | `8.88 s` | Yes (4/4) |
+| **Parking** (pause between turns) | `0.0%` | `44.3%` (`11 s`) | `485.2` | `646 s` | Yes (4/4) |
+| **Headroom admission** | `0.0%` | `67.5%` (`75 s`) | `409.8` | `690 s` | Yes (4/4) |
+| **Session cap `n=20`** (lossless) | `0.0%` | `58.4%` (`117 s`) | `379.8` | `803 s` | **Yes (4/4)** |
+| **TTL pin (soft / lock)** | `0.0%` | `0.0%` (`0 s`) | `65.8 / 65.0` | `181 / 184 s` | **No (0/4)** |
+| **No control** | `0.0%` | `0.0%` (`0 s`) | `65.0` | `184 s` | **No (0/4)** |
+
+Three practical lessons stand out for production operators:
+
+1. **TTL pinning does nothing under overload:** Both soft and hard KV-cache TTL pins collapsed `4/4` runs right alongside unmodified FCFS (`65.0` on-time goodput vs. `584.5` when shedding at `n=20`).
+2. **Shedding and parking beat plain queuing on goodput:** Lossless session capping kept hits in `30/30` runs with zero rejections, and **mid-overload pausing caps** recovered already-collapsed engines (`9/9` + `10/10` A100, `7/7` valid A40, `4/4` TP4 32B — auto-releasing at `4,810–5,320 s`, Figure 3b). If clients tolerate `429` retries, shedding at `n=20` keeps `p95` first-reply latency at **`1.93 s`** and achieves the highest goodput (`584.5`).
+3. **Load-aware escape routing cascades collapse across replicas:** On a 4-replica A100 cluster (`1.35× λ_ref` each), a 400-session surge hit replica `e0`. Sticky routing isolated the damage to `e0`. Load-aware escape routing spilled traffic onto `e1–e3`, triggering cold migration misses that **collapsed all `4/4` replicas (`3/3` seeds)**—driving median latency from `15.7 s` to **`255.8 s`** and uncached prefill to `7,756` tokens/req! Pairing escape routing with a **per-replica session cap `32`** kept high hit rates cluster-wide (`3/3`) at **`18.7 s`** (`13.7×` faster, `7.8×` less prefill than uncapped escape, and `2.7×` faster than a global cap of `128`; Figure 3a).
+
+![Multi-GPU follow-up hit trajectories comparing 4-replica escape routing cascade vs per-replica cap 32, and TP4 32B mid-overload pausing cap 18 recovery](/arxiv-visuals/arxiv-prefix-cache-thrashing-llm-agents/fig3-multi-gpu.png)
+
+## Critical Reading & Boundaries
+
+- **Model vs. engine gap:** Real engines do partial prefix reuse, decode-time eviction, and preemption (every collapsed vLLM run preempted `64–97` requests vs. zero across 81 SGLang FCFS runs). Theorem 1's strict statement is asymptotic and excludes decode memory growth.
+- **Pool-sized caps vs. closed-loop caps:** In the calibrated 300k-token model, Theorem 2's mathematically guaranteed non-pausing cap is `n* = 7` (certified up to `1.239× λ_ref` with `≥99.5%` hit floor, Table 4). That bounded queues in `2/4` A100 runs and `8/8` A40 runs at `1.15× λ_ref`, whereas closed-loop cap `20` (which operators typically pick for throughput) is only theoretically certified below `0.9502× λ_ref`.
+- **Single-agent replay & simulated diurnal traces:** SWE-bench Verified replays restored hits in only `1/5` runs at `0.80× λ_ref` inside 12 hours, underscoring how slowly real workloads drain once trapped.
+
+## Takeaway
+
+Never size an agent-serving cluster around its warm prefix-cached peak throughput. Benchmark **cache-disabled `λ_ref`**, provision margin below it, **never trust TTL pins or global load-aware escape routing without per-replica concurrency caps**, and deploy **per-replica session gates** (with shedding or between-turn parking if you care about tail SLOs) so a one-minute burst never turns into a 12-hour outage.
+
+:::
+
+:::zh
+
+**论文：** [Prefix-Cache Thrashing: Stability Limits and Admission Control in LLM Agent Serving](https://arxiv.org/abs/2612.29390)  
+**作者：** Akshat Valse, Mahdi Samani, Ali Jannesari（爱荷华州立大学）  
+**分类：** 机器学习（`cs.LG`）、分布式与集群计算（`cs.DC`）、性能工程（`cs.PF`）  
+**阅读范围：** arXiv 完整 HTML 与配套 PDF（第 1–8 节、定理 1–2、命题 3、表 1–4、图 1–3；全文 191 页含完整证明附录）
+
+## 一分钟突发流量，就足以把推理集群锁死在 35 倍延迟
+
+多轮编程与工具调用智能体每一轮都会重发不断膨胀的对话历史。
+**SGLang** 和 **vLLM** 等生产级推理引擎依赖 GPU 前缀缓存跳过重复的预填充计算，从而跑出远高于“无缓存（全未命中）”基线的吞吐量。
+
+爱荷华州立大学这篇研究揭示了一个非常凶险的生产陷阱：**只要到达率超过无缓存吞吐（`λ_ref`），一次仅持续 1 分钟、包含 200 个会话的突发流量，就能把 SGLang 0.5.22 和 vLLM 0.32.0 永久锁死在 KV 缓存抖动（thrashing）里直到任务结束。**
+在五组单卡配置（A100/H200/A40 上的 Qwen2.5-7B、Llama-3.1-8B、原生 KV 池）中，**30 次突发实验全部崩溃（30/30）**，而**未突发的对照组全部健康（30/30）**（第 3.1 节、表 2）。
+
+就算把这 200 个额外会话平摊到 **10 分钟甚至 30 分钟**，A100 和 A40 上依然是 **8/8 全部崩溃**。
+崩溃后果极其惨烈：
+- 会话中位延迟相对限流组飙升 **`≥20.8–35.4 倍`**（例如 `1.35× λ_ref` 下从 `58.6 秒` 暴涨至 `1,571 秒`）。
+- 未命中预填充词元暴增 **`9.5–25.9 倍`**。
+- SLO 有效吞吐暴跌至基线的 **`0.03 倍`**（限流组保持在 `0.80 倍`）。
+- 在四卡 TP4 **Qwen2.5-32B** 上，**8/8** 次突发实验全部丢失缓存命中（5 次满足严格队列增长斜率判据）。
+- 在按温热容量 70% 回放的真实昼夜流量模拟中（完全不加人工尖峰），系统一天有 **6%–72%** 的时间处于崩溃状态（原生池达 12%–78%），而静态会话上限在全部 `12,735` 次运行中**零崩溃**。
+
+## 定理 1：前缀命中再便宜，也抬不高稳定阈值
+
+根源在于**工作集驱逐放大效应**。
+并发会话一多，KV 池被塞满，活跃会话会在下一轮工具调用返回之前就把彼此的前缀缓存驱逐掉。
+原本的命中变成全量预填充未命中，队列拉长，更多会话滞留池中，进一步驱逐更多缓存——系统就这样跌入亚稳态死循环。
+
+作者在 FCFS + LRU 排队模型中严格证明了**定理 1**：**无论前缀命中本身有多便宜，它都无法把系统稳定阈值抬高到无缓存容量 `λ_c = μ* · λ_miss` 之上。**
+- 低于 `λ_c`，队列会无限次清空，后续轮次持续命中。
+- 高于 `λ_c`，一旦形成足够深的积压，几乎必然在有限时间后**所有后续轮次永久未命中**，队列至少线性增长。
+- 直观原因来自 LRU 栈性质：在 `300k` 词元缓存池上，只要前面排着 `150` 个提示词不少于 `2,000` 词元的会话，你的旧缓存就一定会在你再次准入前被踢出（公式 2）。
+
+![SGLang 与 vLLM 突发后降载恢复结果：实测恢复边界精准落在 1.0055 倍无缓存吞吐](/arxiv-visuals/arxiv-prefix-cache-thrashing-llm-agents/fig2-recovery-boundary.png)
+
+默认 SGLang（300k 池）上长达 12 小时的精细降载实验，把理论验证到小数点后两位（第 3.2 节、图 2）：
+- 降载到 `≤0.80× λ_ref` 后，合成负载全部恢复命中（`0.85×` 在 `8,700 秒` 内恢复为 `0/3`）。
+- 精细切分将恢复边界锁定在 **`1.0055× λ_ref`**（95% 置信区间 `[0.9709, 1.0371]`），与实测深队列速度 **`1.019× λ_ref`** 只差 `0.014×`。
+- 贴近阈值时排空慢得惊人：在 `0.95× λ_ref` 下虽然 `6/6` 运行都呈负漂移，但 12 小时内真正恢复命中的只有 `1/6`。
+
+## 真正有效的防御手段（以及集群里最坑的路由策略）
+
+作者在 `1.65× λ_ref`、200 会话突发下横向评测了 10 种准入与缓存控制策略（第 3.3 节、表 3）：
+
+| 策略 | 拒绝率 | 排队占比（中位等待） | 按时完成数（140s） | 首字 p95 延迟 | 是否保住高命中 |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| 无突发（参照基线） | `0.0%` | `0.0%`（`0 s`） | `575.0` | `1.88 s` | 是 |
+| **超额丢弃（`n=20`）** | `24.6%` | `0.0%`（`0 s`） | **`584.5`** | **`1.93 s`** | **是（4/4）** |
+| **按延迟丢弃** | `26.2%` | `0.0%`（`0 s`） | `508.5` | `8.88 s` | 是（4/4） |
+| **轮间暂停（Parking）** | `0.0%` | `44.3%`（`11 s`） | `485.2` | `646 s` | 是（4/4） |
+| **余量准入（Headroom）** | `0.0%` | `67.5%`（`75 s`） | `409.8` | `690 s` | 是（4/4） |
+| **会话上限 `n=20`（无损排队）** | `0.0%` | `58.4%`（`117 s`） | `379.8` | `803 s` | **是（4/4）** |
+| **TTL 缓存锁定（软/硬）** | `0.0%` | `0.0%`（`0 s`） | `65.8 / 65.0` | `181 / 184 s` | **否（0/4）** |
+| **无控制（原生 FCFS）** | `0.0%` | `0.0%`（`0 s`） | `65.0` | `184 s` | **否（0/4）** |
+
+对生产运维来说，有三条教训极其深刻：
+
+1. **过载时 TTL 缓存钉住完全无效：** 无论软 TTL 还是硬锁定，都和无控制一样 `4/4` 全面崩溃（按时完成仅 `65.0`，而 `n=20` 丢弃高达 `584.5`）。
+2. **丢弃与轮间暂停的有效吞吐高于纯排队：** 无损会话上限在 `30/30` 突发中零拒绝保住命中，而**崩溃后介入的轮间暂停上限**能把已经彻底卡死的引擎救回来（A100 `9/9` 与 `10/10`、A40 有效 `7/7`、四卡 TP4 32B `4/4`，在 `4,810–5,320 秒` 自动解除，图 3b）。若业务允许 `429` 重试，`n=20` 超额丢弃能把首字 p95 死死按在 **`1.93 秒`** 并拿下最高有效吞吐（`584.5`）。
+3. **负载均衡逃逸路由会把故障传染给全集群：** 在四副本 A100 集群上（每副本 `1.35× λ_ref`），400 个会话突发打向 `e0`。粘性路由把灾难隔离在 `e0`；而负载感知逃逸路由把会话溢出到 `e1–e3`，冷迁移未命中瞬间引发雪崩，**4 个副本全部崩溃（3/3 种子）**——中位延迟从 `15.7 秒` 飙到 **`255.8 秒`**，未命中预填充高达 `7,756` 词元/请求！一旦给逃逸路由配上**单副本上限 `32`**，全集群保住高命中（`3/3`），延迟回到 **`18.7 秒`**（比无上限逃逸快 `13.7 倍`，预填充少 `7.8 倍`，比全局上限 `128` 仍快 `2.7 倍`；图 3a）。
+
+![多卡后续轮次命中率轨迹：四副本逃逸路由雪崩 vs 单副本上限 32，以及 TP4 32B 崩溃后暂停上限 18 自愈恢复](/arxiv-visuals/arxiv-prefix-cache-thrashing-llm-agents/fig3-multi-gpu.png)
+
+## 批判性阅读与边界
+
+- **理论模型与真实引擎的差距：** 真实引擎支持部分前缀复用、解码期驱逐与抢占（vLLM 每次崩溃都触发 `64–97` 次抢占，而 SGLang FCFS 81 次运行均为 0）。定理 1 是渐近结论，未建模解码阶段显存增长。
+- **理论认证上限偏保守：** 在 `300k` 池模型里，定理 2 给出零崩溃严格保证的上限是 `n* = 7`（认证至 `1.239× λ_ref`，表 4）；在 `1.15× λ_ref` 实测中，A100 有 `2/4` 队列有界、A40 为 `8/8`。工程上常用的闭环上限 `20`，理论认证其实只在 `0.9502× λ_ref` 以下。
+- **真实轨迹排空更慢：** SWE-bench Verified 回放负载在 `0.80× λ_ref` 下，12 小时内只有 `1/5` 恢复命中，再次提醒线上切忌贴边跑满。
+
+## 启发
+
+部署智能体推理集群，绝对不要按前缀缓存全命中时的峰值吞吐做容量规划。
+务必先测出**无缓存基线 `λ_ref`**，在此之下留足安全余量，**不要指望 TTL 锁定或无上限逃逸路由救场**，而是在**每个副本前部署会话并发闸门**（重视尾延迟就配合超额丢弃或轮间暂停）——这样才不会因为一分钟的流量尖峰，换来长达半天的雪崩故障。
+
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.29390 (sha256: 2248a61545b1f1762e11d3b8a811f39484e0120d2a4984d47220f188119723e4); companion PDF https://arxiv.org/pdf/2612.29390 (sha256: 4db1ce55167603bd9cc06629485b4761f6319c12ac85bbe149e862a20a4844cd) */}
