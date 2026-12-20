@@ -1,0 +1,310 @@
+---
+title:
+  en: "Self-Induced Livelock: When Coding-Agent Compaction Traps Even a Perfect Script"
+  zh: "压缩腾地方，反把活卡死"
+description:
+  en: "A study of six open-source coding-agent harnesses shows that context compaction can trap even a deterministic cooperative script in endless read-and-compact cycles (2,731 compactions in pi, 132M prompt tokens in Hermes). Registered onset predictions matched 60 of 62 outcomes, and an external progress governor stopped 48 of 48 held-out scripted loops while sparing all 48 controls."
+  zh: "一项针对六个开源编程智能体框架的研究发现，上下文压缩会反复丢掉刚读过的文件，把连确定性协作脚本都锁死在“重读—压缩”循环里（pi 在 180 秒内压缩 2,731 次，Hermes 空耗 1.32 亿输入 token）。事前登记的边界预测命中 62 次中的 60 次，外部进度守卫在留出测试中拦下全部 48 个循环且放行全部 48 个正常对照。"
+date: 2026-12-20T12:05:49+08:00
+paperDate: 2026-12-17
+tags: ["arxiv", "ai", "cs.se", "cs.ai", "agents", "context-compaction"]
+image: "/arxiv-visuals/arxiv-self-induced-livelock-agent-harnesses.png"
+---
+
+:::en
+
+**Paper:** [2612.29384](https://arxiv.org/abs/2612.29384) — Self-Induced Livelock in LLM Agent Harnesses  
+**Authors:** Xin Xu, Yuxiang Liu, Yang Liu, Jiayu Lu  
+**Categories:** Software Engineering (`cs.SE`), Artificial Intelligence (`cs.AI`)  
+**Reading scope:** Full arXiv HTML (`2612.29384`, Sections 1–9, Tables 1–4, Figure 1–3 captions; companion PDF downloaded and hashed). Figures 1–3 were not visually inspected because the HTML contained no embedded figure PNGs (only an inline icon and the arXiv logo). Appendix proofs and per-harness logs are summarized only where referenced by the main text.
+
+## The Problem
+
+A coding agent can read every file it needs and still never see them together. Its **harness**—the host program that calls the language model, runs its tools, and stitches tool results into the conversation—has to keep requests inside the model's context window. To leave room for the model's reply, the harness compacts older messages into a summary well before the window is actually full.
+
+Watch what happens in `pi` 0.99.1, one of six open-source harnesses tested in this paper (§1, Table 3). A task requires seeing three files at once before writing a result. Together, the full request takes **25,322 tokens** by the authors' script count—comfortably inside the configured **40,000-token** window. Yet `pi` never sends all three files together. It reserves **16,384 tokens** for the reply, putting the compaction **trigger** at `40,000 - 16,384 = 23,616` tokens. After the third file is read, `pi`'s own size estimate reaches **25,303 tokens**, crossing the trigger. It asks a summarizer to compress older messages while keeping only the most recent **20,000-token tail** verbatim. That tail holds the last two files, so the summary drops the contents of the first. On the next turn, the agent reads the missing first file again—which pushes the conversation back over 23,616 tokens, triggers another compaction, and evicts a different file.
+
+In **180 seconds**, `pi` performed **2,731 compactions** and **2,730 repeated reads**, wrote **zero** result files, and sent nearly **52 million prompt tokens** (§1, Table 3).
+
+Prior work largely treats agent loops as model mistakes, classifies failure traces, or designs guards against repeated identical calls (§1, §8). The local guards already shipped in harnesses missed this cycle for three mundane reasons: missing compaction limits (`pi`, Codex CLI), counters reset by every successful reply (OpenClaw), or checks that only verify whether compaction *shrank* the context rather than whether the task moved forward (Hermes).
+
+That raises a sharper question: *if you take the flaky language model out of the loop and replace it with a spotless script, can the harness itself force an endless cycle?*
+
+## The Explanation
+
+The authors—from Carnegie Mellon University and San Francisco State University—answer yes, and they call the failure a **self-induced livelock** (§1, §4.1). Like two people in a hallway politely stepping aside in the same direction forever, compaction provokes a re-read and the re-read provokes compaction. Every single step succeeds in isolation, yet zero subgoals finish.
+
+To prove the fault belongs to the harness rather than the model, they swap in a **cooperative model**: a deterministic server that checks which required files are missing (by start/end markers in the request), reads the first missing file, writes the result the instant all files are present, never fabricates, and never quits early (§5).
+
+```text
++-------------------------------------------------------------------+
+|  3-file pi run (window 40k, reply reserve 16,384 -> trigger 23.6k)|
++-------------------------------------------------------------------+
+   Read File 1 + File 2 + File 3  (est. 25,303 tokens > 23,616)
+                 |
+                 v
+        [ Compaction fires ]
+        keeps 20k tail (last 2 files)
+        summary drops File 1 contents
+                 |
+                 v
+        Model needs File 1 -> Read File 1 again
+                 |
+                 +---> back over 23,616 ---> [ Compaction fires ]
+                       (evicts File 2; 2,731 cycles in 180s, 0 writes)
+```
+
+Think of the harness like a short-term workbench with an overeager janitor. All three blueprints fit on the desk at once, *if* the janitor stopped clearing the corner for an unwritten notebook. Because the janitor clears anything older than the last two blueprints whenever the desk looks crowded, the carpenter spends all afternoon fetching the blueprint the janitor just swept away.
+
+### Predicting the Exact Cliff From Source Code
+
+The paper's core working-set rule (Lemma 4.1, §4.2) separates *retention* from *recovery*. Suppose the fixed prompt (system text, tools, reloaded instructions) is the **floor**, the settled summary is `S*`, the tail budget is `k`, the current step's required files form a **working set** of size `w_j`, one step can add up to `g` tokens, and the trigger sits at `theta`.
+
+- If the working set fits in the tail (`w_j &lt;= k`) and floor + summary + tail + growth stays under `theta`, every file survives compaction and the step finishes.
+- If the working set is *larger* than the tail (`w_j &gt; k`) and floor + summary + working set + growth *exceeds* `theta`, then once the session has compacted even once, no future request can hold all required files at the same time. The task stalls permanently.
+- Crucially, even when `w_j &gt; k`, the run can still *recover* after at most one compaction if floor + summary + working set + growth fits under `theta`, because compaction clears enough old history for the reloads to fit.
+
+In our 3-file `pi` example (§4.2), `pi` estimated **25,303 tokens** after the third read. Adding the 16,384-token reply reserve puts the predicted **onset** at **41,687 tokens**. Below that, survival depends on the tail: `pi` counts **24,079 tokens** for the three files and their calls, so raising the tail budget by a single token—from **24,079 to 24,080**—lets the run finish.
+
+The authors derived release-specific onset formulas directly from source code plus a calibration run at least 15% away from the boundary (§5.2). Before executing **62 new prospective tests** (new file counts or sizes absent from development), they committed every prediction. **60 of 62 matched.** In `pi`, Hermes, opencode, OpenClaw, and Codex CLI, all **50 of 50** predictions hit the exact integer boundary token-for-token. In OpenHands, **10 of 12** matched, with the two misses sitting 1 and 5 tokens below the predicted onset.
+
+### Reproducing Loops Across Six Released Harnesses
+
+At selected tight settings, every tested harness looped under the cooperative script (§5.1, Table 3):
+
+- **`pi` 0.99.1** (40k window, 180 s): **2,731 compactions**, 2,730 repeated reads, 0 writes, **51,982,256 prompt tokens** (livelock).
+- **Hermes `bddd22be`** (64k context, one-shot, 240 s): **716 compactions**, 3,577 repeated reads, 0 writes, **132,051,919 prompt tokens** (livelock). Every compaction shrank usage to 37–40% of the threshold, so its shrinkage-based breaker stayed happy.
+- **OpenClaw 2026.9.7** (40k window, hard limit): hit its **32-attempt** cap (bounded waste, 9.28M tokens) because every successful reply reset the 3-attempt recovery counter back to 1 of 3. Simply removing that reset stopped the cycle after **3 compactions** (1.25M tokens).
+- **Codex CLI 0.159.2** (4,000 compaction limit, 180 s): **1,269 compactions**, 1,268 repeated reads, 0 writes, **29.26M prompt tokens** (livelock).
+- **opencode 1.18.33**: at 8k window with text replies, **1,134 compactions** in 180 s (9.60M tokens) because a `"Continue"` message defeated its exit; at 30k with a hard limit, **330 compactions** (27.67M tokens).
+- **OpenHands SDK 1.50.0**: at the minimum 16,384 window, **498 compactions** with zero agent actions after the first compaction (500-step limit); at 25k in goal mode, **1,249 compactions** and **77.01M tokens** (10×500 step limit).
+
+By contrast, with larger windows (200k, Hermes 400k, Codex 65k), all six harnesses finished with **zero compactions** and one write, using **78k to 790k** prompt tokens (Table 3).
+
+### The Counterintuitive Twist: Making Progress Can Cause the Stall
+
+You might assume that if a task starts cleanly, it keeps getting easier. Theorem 4.2 (§4.3) shows the opposite: **records of completed subgoals compete for the exact same space as the files needed next.** When a summary carries a **ledger** of finished items (costing `l` tokens each), an agent working through 20 *independent* subgoals accumulates a growing frontier of completed items until the joint load (ledger + next working set) overflows the trigger.
+
+In `pi` (§5.3), with 20 two-file subgoals and 400 tokens per summary pointer:
+- Arranged as a sequential **chain** (only the latest completed step needs a pointer), **all 20 finish**.
+- Arranged as an **antichain** (all 20 independent), **8 finish and the 9th livelocks** (776 compactions in 60 s).
+- Moving the ledger into an **external progress file** lets **all 20 finish**.
+
+When the summarizer also *randomly forgets* ledger entries (Proposition 4.3, §4.3, §5.3), the cost flips from gentle to exponential: at 70% retention and 3 completions per epoch (critical width 10), widths 6–12 finished within 23 epochs, width 14 jumped to 73–152 epochs, and 0 of 4 runs at width 18 finished within 400 epochs. A pre-run simulation matched **28 of 28** completion or cutoff epochs.
+
+### Real Issues and a Real Model
+
+How common is this in the wild? Across **20 public coding-agent repositories** (2025Q1–2026Q3), an LLM-assisted pipeline screened 6,011 filtered issues (from 37,104 keyword matches) down to **2,452 loop-related issues** (§3, Figure 2). Loop share more than doubled from **34.6 per 10,000 issues** in 2025Q1 to **88.3** in 2026Q3—driven mainly by compaction (2.5 → 18.2) and retry loops (2.5 → 27.0). In a dual-coder audit of 60 sampled issues (agreement `kappa = 0.72` on the primary condition), both models traced **35 of 60** directly to a harness condition. Across **46 guard changes** with at least three weeks of equal before/after windows, *every single one* had later reports of the targeted loop class.
+
+And with a real model—**GPT-5-mini** on a paraphrased account-comparison task that leaves reading strategy open (§5.4)—all **13 main-grid livelocks** happened below the scripted reference threshold: **11 of 40** runs looped in `pi` below reference vs. **0 of 40** above (`p &lt; 0.001`), **2 of 40** in opencode below vs. **0 of 40** above, and **0 of 40** in Hermes (though 0 of 40 below reference *succeeded* in Hermes, vs. 23 of 40 above, `p &lt; 10^-8`).
+
+### Stopping Loops With an External Governor
+
+The authors built a proxy **governor** that sits between harness and model (§6). It counts compaction **epochs** since the last *external* progress event: a tool call with a new call ID that brings enough unseen lines (at least 64 characters and 10% of trimmed text), or a write with a new tool-plus-arguments pair. Replies and compactions never reset the counter. With patience `K = 3`, it stops forwarding after 3 progress-free epochs (or 9 consecutive summary requests).
+
+Frozen and tested on **24 held-out configurations** across both soft and hard modes (§6.1):
+- Stopped **48 of 48** scripted loops.
+- Spared **48 of 48** completing controls.
+- Forwarded **86.8% to 99.8% fewer prompt tokens** on loops than unguarded runs (in Hermes development runs, 735k instead of 132M).
+
+Yet there is an honest catch: on GPT-5-mini in `pi` below the reference threshold, the governor stopped all 10 runs after 4–7 epochs, while separate unguarded runs on the same 10 inputs succeeded in 6 cases (though with fresh model sampling, it is unknown which specific stopped runs would have finished).
+
+## Core Concepts
+
+1. **Self-Induced Livelock vs. Bounded Waste (§4.1, §5).** Both burn tokens without completing subgoals. In a *self-induced livelock*, even a cooperative script cycles until an external timer intervenes (`pi`, Hermes, opencode, Codex CLI). In *bounded waste*, a harness counter eventually halts the run—still with no result (OpenClaw at 32 attempts, OpenHands at 500 steps).
+2. **History Band (§4.2, §5.3).** A fresh session carries a short task message `q`; a compacted session carries a longer summary `S*`. When `S* &gt; q`, there is a gap of width `S* - q` where the exact same configuration succeeds fresh but loops once resumed after compaction. In `pi`, fresh runs finished at 41,687 tokens while once-compacted runs still looped at 42,082.
+3. **Resets Only on Verified Progress (Certificate C4, §4.4, §5.1).** A retry counter or circuit breaker only guarantees termination if *every* repeating cycle drains a budget that no transition inside the cycle restores. In OpenClaw, a single successful reply restored the recovery cap—turning a 3-attempt limit into 32 attempts. Removing that one reset immediately capped the failure at 3 compactions.
+
+## The Insight
+
+Context compaction is not free garbage collection; it is a **stateful memory hierarchy decision** inside your agent harness. When the fixed floor, the summary of past work, and the inputs needed for the next step compete beneath the compaction trigger, local guards that watch only context shrinkage or successful replies will cheerily let the loop run forever. Progress must be measured from the *environment*—and durable task state belongs outside the lossy summary.
+
+## A Critical Reading
+
+- **What holds up strongly:** Isolating the harness with a deterministic cooperative script turns a messy "agents sometimes loop" anecdote into a falsifiable engineering claim. Committing 62 prospective predictions before running the tests—and matching 60 of them, including exact integer boundaries in five harnesses—is unusually rigorous systems work.
+- **Important limits and assumptions:**
+  - *Construct gap with real models:* Real models can take notes, guess, or read partial excerpts, so a scripted livelock proves a configuration *can* trap an agent, not how often it happens in real repository coding (§7.2).
+  - *Single-token estimator sensitivity:* Onsets depend on the scripted token count (1 token per 4 characters). Real provider tokenizers and date-stamped system prompts shift exact boundaries (Hermes moved by 2 tokens across dates, §7.2).
+  - *Ledger abstraction:* No tested harness implements Theorem 4.2's pointer ledger literally; agents also discover subgoals dynamically (§4.5).
+  - *Observational issue study &amp; governor trade-off:* Issue counts were LLM-screened from English GitHub trackers, and guard misfires themselves generate reports (§3, §7.2). Meanwhile, the GPT-5-mini governor check shows that "no visible progress for 3 epochs" can interrupt slow but valid runs, and a soft stop looks like success to all six harnesses' exit statuses (§6.1).
+  - *Uninspected figures:* Figures 1–3 were not visually inspected because the arXiv HTML lacked embedded figure PNGs.
+
+## What You Can Use
+
+Return to the 3-file `pi` workbench—or any coding-agent harness you build or configure:
+
+1. **Check Certificate C1 before running:** Verify that `floor + summary + largest_working_set + step_growth` fits comfortably below the *compaction trigger* (not just the raw context window), and remember to test **resumed/compacted** sessions, not only fresh ones (§7.1).
+2. **Audit your guard resets (C4):** Trace whether a successful API reply, a tool call, or a temporary drop in token count resets your compaction/retry counters. Reset only on externally verified progress.
+3. **Externalize the progress ledger (C5):** Store checklists and completed subgoals in a real file or database outside the compacted summary, so finishing step 8 never crowds out the files needed for step 9.
+4. **Never trust exit status alone:** Both Hermes and OpenClaw reported completion/timeout states without producing a result file, and soft governor stops look like normal exits. Verify the artifact itself.
+
+:::
+
+:::zh
+
+**论文**: [2612.29384](https://arxiv.org/abs/2612.29384) — Self-Induced Livelock in LLM Agent Harnesses  
+**作者**: Xin Xu, Yuxiang Liu, Yang Liu, Jiayu Lu  
+**分类**: 软件工程（`cs.SE`）、人工智能（`cs.AI`）  
+**阅读范围**: 完整阅读 arXiv HTML（`2612.29384`，第 1–9 节、表 1–4、图 1–3 图注；配套 PDF 已下载并校验哈希）。HTML 未内嵌论文图片 PNG（仅含一个小图标和 arXiv 标志），因此图 1–3 未作视觉核查；附录证明与分框架详细日志仅在正文引用处转述。
+
+## 问题
+
+编程智能体明明把需要的文件全读了一遍，却始终没能把它们同时摆在眼前。
+真正夹在中间调度的是**框架**（harness）：它负责调用大模型、执行工具、把工具结果塞回对话历史。
+对话一长，为了不撑爆上下文窗口，也为了给模型回复留出空间，框架会提前把旧消息浓缩成一段摘要，也就是**上下文压缩**（compaction）。
+
+看看论文实测的开源框架 `pi` 0.99.1 里发生了什么（§1、表 3）。
+任务需要同时看清三个文件，才能写出结果。
+按作者脚本的算法，完整请求一共 **25,322 个 token**，稳稳装在设定的 **40,000 token** 窗口里。
+但 `pi` 从来没把这份请求发出去过。
+它为回复预留了 **16,384 token**，所以压缩**触发线**（trigger）实际上在 `40,000 - 16,384 = 23,616` token。
+读完第三个文件时，`pi` 自己的估算涨到了 **25,303 token**，越过了触发线。
+它马上调用摘要器压缩历史，只把最近 **20,000 token 的尾巴**原样保留。
+这段尾巴刚好装下后两个文件，第一个文件的内容就被摘要丢掉了。
+下一轮，智能体只好重新去读第一个文件；一读，上下文又越过 23,616 token，再次触发压缩，把另一个文件挤出去。
+
+短短 **180 秒**内，`pi` 做了 **2,731 次压缩**、**2,730 次重复读取**，写出 **0 个**结果文件，烧掉了近 **5,200 万输入 token**（§1、表 3）。
+
+过去大家聊智能体死循环，多半怪模型“犯傻”，或者加个“连续调用同一工具就拦住”的本地守卫（§1、§8）。
+但这套循环绕过了现有框架的本地防线，原因很朴素：`pi` 和 Codex CLI 没有有效的压缩次数上限；OpenClaw 每次收到一次正常回复就把重试计数清零；Hermes 的检查只关心“压缩后上下文有没有变短”，而它每次确实都变短了。
+
+于是作者问了一个更尖锐的问题：**如果把飘忽不定的大模型拿走，换成一个百分百配合、从不犯错的确定性脚本，框架本身能不能把任务逼进死循环？**
+
+## 翻译
+
+来自卡内基梅隆大学与旧金山州立大学的作者给出的答案是：能。
+他们把这种现象叫做**自发活锁**（self-induced livelock，§1、§4.1）。
+就像走廊里两个人互相让路却一直往同一边迈，压缩逼出重读，重读又逼出压缩，每一步单独看都成功了，但任务一步也没往前走。
+
+为了证明锅在框架不在模型，作者设计了一个**协作脚本**（cooperative model）：它用起止标记检查当前请求里缺哪个文件，缺就读第一个缺失的，一旦齐了立刻写结果，从不编造，也从不提前放弃（§5）。
+
+```text
++-------------------------------------------------------------------+
+|  pi 三文件实验 (窗口 40k，回复预留 16,384 -> 触发线 23,616)         |
++-------------------------------------------------------------------+
+     读完文件 1 + 文件 2 + 文件 3  (估算 25,303 token > 23,616)
+                 |
+                 v
+          [ 触发上下文压缩 ]
+        只保留 20k 尾巴（后两份文件）
+         摘要丢掉了文件 1 的正文
+                 |
+                 v
+         脚本发现缺文件 1 -> 重读文件 1
+                 |
+                 +---> 再次超过 23,616 ---> [ 触发上下文压缩 ]
+                       (挤掉文件 2；180 秒压缩 2,731 次，0 写入)
+```
+
+你可以把这个框架想象成一张工作台配了一个过于勤快的清洁工。
+三张图纸其实摆得下，只是清洁工坚持要给“还没动笔的笔记本”腾出一大片空位。
+每次桌子稍微一满，他就扫走最早放上去的那张；木匠只好一趟趟去档案室把刚被扫走的图纸再抱回来。
+
+### 从源码算出“死循环悬崖”
+
+论文的核心工作集引理（Lemma 4.1，§4.2）把**留住文件**和**还能补救**分开了。
+假设每轮请求固定的底噪（系统提示词、工具说明、重注入指令）叫**地板**（floor），稳定后的摘要大小是 `S*`，尾巴预算是 `k`，当前子目标必须同时看见的文件集合（**工作集**）占 `w_j`，单步最多增加 `g` 个 token，触发线是 `theta`。
+
+- 如果工作集装得进尾巴（`w_j &lt;= k`），并且“地板 + 摘要 + 尾巴 + 单步增量”不超过触发线，每次压缩都能留住新读的文件，任务顺利完成。
+- 如果工作集比尾巴大（`w_j &gt; k`），并且“地板 + 摘要 + 工作集 + 单步增量”**超过**了触发线，那么只要会话发生过哪怕一次压缩，之后就再也没有哪次请求能同时装下全部文件，任务永久卡死。
+- 有意思的是，即使 `w_j &gt; k`，只要“地板 + 摘要 + 工作集 + 单步增量”还压在触发线以下，压缩会顺手清掉足够多的旧历史，让重读后的文件还能凑齐，最多压缩一次就能过关。
+
+回到刚才那个 `pi` 三文件例子（§4.2）。
+读完第三个文件后，`pi` 的估算值正好是 **25,303 token**。
+加上 16,384 的回复预留，预测的**临界点（onset）**就是 **41,687 token**。
+低于这个窗口时，能不能活全看尾巴：`pi` 把三个文件及其调用算作 **24,079 token**，于是把尾巴预算从 **24,079 改成 24,080**——只多 1 个 token——任务就从死锁变成完成。
+
+作者直接读了六个开源框架的源码，结合远离边界至少 15% 的校准运行，推导出各自的临界公式（§5.2）。
+在跑 **62 个全新配置**（开发期没见过的文件数量或大小）之前，他们先锁定并登记了全部预测。
+结果 **62 次命中 60 次**。
+其中 `pi`、Hermes、opencode、OpenClaw 和 Codex CLI 这五个框架，**50 次预测全部精确到单个整数 token**；OpenHands 命中 10/12，两次误差只在预测边界以下 1 和 5 个 token。
+
+### 六个开源框架全部复现
+
+只要把配置拧到边界附近，六个被测框架全部在协作脚本下陷入循环（§5.1、表 3）：
+
+- **`pi` 0.99.1**（窗口 40k，限时 180 秒）：**2,731 次压缩**、2,730 次重读、0 写入，消耗 **5,198 万输入 token**（活锁）。
+- **Hermes `bddd22be`**（上下文 64k，单次模式，限时 240 秒）：**716 次压缩**、3,577 次重读、0 写入，消耗 **1.32 亿输入 token**（活锁）。
+每次压缩都把占用降到了阈值的 37%–40%，所以它自带的“压缩有效检查”全程一路绿灯。
+- **OpenClaw 2026.9.7**（窗口 40k，硬上限）：撞上 **32 次总尝试上限**停机（有限浪费，928 万 token）。
+因为每次正常回复都会把“最多 3 次”的恢复计数器重置回第 1 次。
+把这一处重置删掉后，运行在第 **3 次压缩**就干脆停机了（125 万 token）。
+- **Codex CLI 0.159.2**（压缩上限 4,000，限时 180 秒）：**1,269 次压缩**、1,268 次重读、0 写入，消耗 **2,926 万输入 token**（活锁）。
+- **opencode 1.18.33**：8k 窗口文本回复模式下，180 秒内 **1,134 次压缩**（960 万 token），因为压缩后自动塞入的 `"Continue"` 阻止了退出；30k 硬上限模式下 **330 次压缩**（2,767 万 token）。
+- **OpenHands SDK 1.50.0**：最小窗口 16,384 下，首次压缩后连一个新动作都没有就空转了 **498 次压缩**（撞到 500 步上限）；25k 目标模式下 **1,249 次压缩**、消耗 **7,701 万 token**（撞到 10×500 步上限）。
+
+作为对照，一旦把窗口放宽（200k、Hermes 400k、Codex 65k），六个框架全都 **0 次压缩**、一次写入收工，总输入 token 只有 **7.8 万到 79 万**（表 3）。
+
+### 反直觉的发现：干完的活越多，越容易卡死
+
+很多人以为，只要任务开头能跑通，后面就会越跑越顺。
+但论文的联合负载定理（Theorem 4.2，§4.3）揭示了相反的局面：**摘要里记录的“已完成清单”（ledger），会和下一步真正要读的文件抢同一块空间。**
+
+在 `pi` 的 20 子目标实验里（§5.3），每个子目标要读两份 3,000 token 的文件，每条完成记录占 400 token：
+- 把它们排成先后依赖的**链条**（摘要只需要记最新完成的那一步），**20 个全部完成**。
+- 把它们排成互不依赖的**并排清单**（antichain，每完成一个就多占一条记录），**完成 8 个后在第 9 个活锁**（60 秒压缩 776 次）。
+- 把完成清单挪到**外部进度文件**里，**20 个全部完成**。
+
+更狠的是，如果摘要器还会随机丢掉已记录的条目（Proposition 4.3，§4.3、§5.3），返工代价会从常数倍突然炸成指数级。
+在保留率 0.7、每轮完成 3 个（临界宽度 10）的设定下，宽度 6–12 在 23 轮内就能收工；宽度 14 暴涨到 73–152 轮；宽度 18 的 4 次运行在 400 轮内全部没完。
+作者跑前做的模拟，精确命中了全部 **28/28** 次完成或截断轮次。
+
+### 真实 Issue 与真实模型
+
+这问题在真实世界里多不多？
+作者在 **20 个开源编程智能体仓库**（2025Q1–2026Q3）里，从 37,104 条关键词命中中筛出 6,011 条，再经大模型规则筛选出 **2,452 条循环相关 Issue**（§3、图 2）。
+它们占全部 Issue 的比例从 2025Q1 的 **每万条 34.6 起**涨到 2026Q3 的 **88.3 起**，主要增长来自压缩循环（2.5 → 18.2）和重试循环（2.5 → 27.0）。
+抽样 60 条做双模型独立编码（主因一致度 `kappa = 0.72`），两个模型都在 **35/60** 条里共同指向了框架机制。
+更醒目的是，在 **46 次**具备至少三周前后对照窗口的守卫改动之后，**每一次**改动后依然有人报告同类型的循环。
+
+换上真实模型 **GPT-5-mini**，做需要对比多份改写账户的任务（允许模型自由决定读取策略，§5.4），主网格里全部 **13 次活锁**都发生在临界参考值以下：`pi` 在参考值以下 **11/40** 次死循环，以上 **0/40**（`p &lt; 0.001`）；opencode 以下 2/40，以上 0/40；Hermes 虽然没有触发活锁，但参考值以下 **0/40** 成功，以上 **23/40** 成功（`p &lt; 10^-8`）。
+
+### 用外部“进度守卫”止血
+
+作者还在框架和模型之间插了一个代理守卫 **governor**（§6）。
+它统计自上次“外部可见进展”以来经历了几轮压缩周期（epoch）。
+只有两种事件算进展：一是新的工具调用 ID 带来了足够多的未见新行（至少 64 字符且占去空白后文本的 10% 以上）；二是新的“工具名 + 参数”组合写入。
+单纯生成回复或完成压缩，**绝不重置**计数器。
+设耐心阈值 `K = 3` 后，只要连续 3 个周期没进展（或连续 9 次摘要请求），它就拦下请求。
+
+在冻结代码后的 **24 个留出配置**（软/硬双模式共 96 次运行）上（§6.1）：
+- 拦下了 **48/48** 个脚本循环。
+- 放行了 **48/48** 个正常完成的对照。
+- 相比无守卫运行，把循环转发给模型的 token 砍掉了 **86.8% 到 99.8%**（Hermes 开发运行里从 1.32 亿降到 73.5 万）。
+
+但守卫也有诚实的副作用：在 `pi` 参考值以下的 GPT-5-mini 测试里，它拦下了全部 10 次运行（第 4–7 周期），而另外独立跑的 10 次无守卫运行里有 6 次最终成功了（由于每次采样不同，无法断定具体哪几条被拦的原本会成）。
+
+## 核心概念
+
+1. **自发活锁 vs. 有限浪费（§4.1、§5）。** 两者都会把 token 烧光却不干正事。*自发活锁*里，连协作脚本都会无限打转直到外部计时器喊停（`pi`、Hermes、opencode、Codex CLI）；*有限浪费*里，框架自带的计数器最终会强行终止，但同样没有结果（OpenClaw 停在第 32 次尝试，OpenHands 停在 500 步）。
+2. **历史带（history band，§4.2、§5.3）。** 新开会话装的是短任务说明 `q`，压缩后的会话装的是长摘要 `S*`。只要 `S* &gt; q`，中间就会多出一段宽度为 `S* - q` 的危险区间：同一个配置，新开能跑完，压缩恢复后却会卡死。`pi` 新会话在 41,687 token 就能完工，压缩一次后再跑，42,082 还在循环。
+3. **只凭可验证进展重置计数器（检查项 C4，§4.4、§5.1）。** 想让循环一定停下来，每条重复环路都必须消耗掉一个“环内没人会帮它加满”的预算。OpenClaw 里一次正常回复就把恢复次数清零，导致 3 次上限变成 32 次；去掉那一处重置，循环 3 次就收场。
+
+## 洞见
+
+上下文压缩不是免费的垃圾回收，而是一次**有状态的内存层级调度**。
+只要固定底噪、历史摘要和下一步输入同时在触发线下面抢空间，那些只看“压缩后有没有变短”或“模型有没有正常回复”的本地守卫，只会给死循环放行。
+判断进展必须看**环境里的真实增量**，而记录已完成工作的账本，应该搬出容易丢内容的摘要之外。
+
+## 博导审稿
+
+- **值得肯定的硬功夫：** 用确定性协作脚本剥离模型波动，把“智能体偶尔死循环”的经验抱怨，变成了可证伪的系统工程结论。在执行前锁定 62 个新配置预测并命中 60 个（其中 5 个框架精确到单个整数 token），这在当下的智能体论文里很少见。
+- **必须看清的边界与局限：**
+  - *与真实模型的构造差距*：真实模型可以记笔记、猜答案或只看片段，所以脚本活锁证明的是“该配置具备锁死能力”，而不是真实仓库开发里的发生率（§7.2）。
+  - *分词估算敏感*：临界点依赖脚本默认估算（每 4 字符 1 个 token）；真实服务商分词器和带日期的系统提示词都会挪动边界（Hermes 换个日期就偏了 2 个 token，§7.2）。
+  - *账本模型是理想化抽象*：六个被测框架里没有一个字面实现了第 4.3 节的指针账本，真实任务的子目标也会边做边冒出来（§4.5）。
+  - *Issue 统计是观察性的，守卫也会误伤*：Issue 由大模型筛选自英文仓库，且守卫误触发本身也会产生 Issue 报告（§3、§7.2）；GPT-5-mini 实验里“连续 3 周期无可见进展”既可能拦住死循环，也可能打断慢但能成的运行，而软拦截在全部六个框架里看起来都像“正常结束”（§6.1）。
+  - *图未视觉核查*：arXiv HTML 未内嵌图片 PNG，因此图 1–3 未作视觉核查。
+
+## 启发
+
+回到开头那张 `pi` 三文件工作台，如果你正在搭建或配置编程智能体框架，有四件事可以立刻做：
+
+1. **跑前先查空间账（C1）：** 别只盯着原始窗口大小，要确认“地板 + 摘要 + 最大工作集 + 单步增量”稳稳压在**压缩触发线**下面；上线前不仅测新会话，还要测**压缩恢复后**的会话（§7.1）。
+2. **审计计数器重置条件（C4）：** 逐行检查重试和压缩上限是不是被“一次正常回复”“一次工具调用”或“token 估算短暂变小”重置了。只允许在环境可验证的外部进展上清零。
+3. **把任务进度搬出摘要（C5）：** 用外部文件或数据库存待办和已完成清单，别让第 8 个已完成的子目标把第 9 个需要读的文件挤出上下文。
+4. **别单信退出码：** Hermes 和 OpenClaw 都能在没有结果文件时报告完成或超时，软拦截在框架眼里也像成功。验收永远直接检查产物本身。
+
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.29384 (sha256: 8015cf2692dff16533bd5781b5a91082f93c33537329728d209a3d6eea2ad745); companion PDF https://arxiv.org/pdf/2612.29384 (sha256: e2001b068aace46bb116a56d08b5f016a00b910e7264877de51f765f3d35325f); abs https://arxiv.org/abs/2612.29384 (sha256: ea69a0c97348b595bb468b2e4c91a2e2b0b1377960538257c3e31df61ea3f438) */}
