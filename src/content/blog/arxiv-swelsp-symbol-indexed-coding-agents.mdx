@@ -1,0 +1,175 @@
+---
+title:
+  en: "SWElsp: Why Symbol Tools Only Save Coding Agent Tokens When They Replace Grep"
+  zh: "符号工具想省钱，先要接管搜索"
+description:
+  en: "SWElsp wires Language Server Protocol symbols directly into grep and traceback outputs, cutting coding agent API cost by 10.1–29.6% while Serena and AiderMap actually raise costs."
+  zh: "SWElsp 把语言服务器符号直接注入 grep 与报错堆栈，让编程智能体 API 成本降 10.1%–29.6%，而直接叠加 Serena 和 AiderMap 反而更贵。"
+date: 2026-12-20T10:43:00+08:00
+paperDate: 2026-12-17
+tags: ["arxiv", "ai", "cs.ai", "coding-agents", "lsp", "efficiency", "swe-bench"]
+image: "/arxiv-visuals/arxiv-swelsp-symbol-indexed-coding-agents.png"
+---
+
+:::en
+
+**Paper:** [SWELSP: Symbol-Indexed Navigation for Efficient Coding Agents](https://arxiv.org/abs/2612.29124)  
+**Authors:** Gwihwan Go, Yujue Wang, Chijin Zhou, Quan Zhang, Zhenpeng Chen, Yu Jiang (Tsinghua University, East China Normal University)  
+**Categories:** Artificial Intelligence (`cs.AI`), Multiagent Systems (`cs.MA`)  
+**Reading scope:** Full arXiv HTML and companion PDF (Sections 1–8, Tables 1–3, Figures 1–5, Appendices A–E)
+
+## Adding Better Tools Can Make Agents More Expensive
+
+Coding agents burn most of their budget exploring repositories, not writing patches. Every time an agent runs `grep`, reads a guessed 100-line window, realizes the function ends 40 lines further down, and reads again, every earlier snippet stays in the conversation history and gets re-billed as input tokens on every subsequent turn (Sections 1 & 3).
+
+The obvious remedy is to hand agents structured, symbol-aware tools—like Language Server Protocol (LSP) lookup or repository maps. Yet **SWElsp** (Tsinghua University & East China Normal University, ICLR 2027) opens with a sharp empirical reality check: **merely handing coding agents symbol tools often makes them *more* expensive and *worse* at solving bugs.**
+
+On OpenHands with SWE-bench Multilingual (300 tasks), popular open-source tools **Serena** (~29.6k stars) and **AiderMap** (~49.1k stars) *increased* total tokens and API costs on all three tested models—raising cost by up to **+34.1%** (Serena on GPT-5.5) and **+44.5%** (AiderMap on DeepSeek-V4-Flash). Why? Because agents kept running familiar `grep` and line reads and treated the symbol tools as *extra* calls layered on top (Section 5.3, Figure 5).
+
+## How SWElsp Fixes It: Output Hooks Before Tools
+
+SWElsp reuses standard Language Server Protocol backends (via Serena's `solidlsp` layer for launching servers; Appendix A) so it needs no auxiliary pruning model and no per-language graph pipeline. It pairs three symbol-indexed tools with two post-execution Bash hooks (Section 4, Figure 2):
+
+1. **Three symbol-indexed tools (`get_code_overview`, `read_def`, `find_refs`):** File outlines return scoped symbol trees without function bodies; `read_def` reads a symbol's exact source range `[start, end)` in one call; `find_refs` groups semantic references by file and enclosing symbol so the agent immediately sees *which* functions call a target.
+2. **Grep output hook:** Whenever `grep` or `rg` returns file-and-line hits, the hook maps each line to its smallest enclosing symbol and appends its scoped address inline—turning `sessions.py:602` into `sessions.py:602 [Session.get]`. The agent never has to guess line windows or run a second lookup.
+3. **Traceback output hook:** When a test or command fails, the hook annotates every stack frame with its enclosing symbol address and automatically attaches the complete source body of the failing test and enclosing method.
+
+![Overview of SWElsp showing the Symbol Analysis Backend, Symbol-based Output Enrichment hooks, and Symbol-Indexed Navigation tools](/arxiv-visuals/arxiv-swelsp-symbol-indexed-coding-agents/fig2-overview.png)
+
+Why does the hook-driven path matter mathematically? Under the paper's fixed-window cost model (Section 3, Eq. 4), retrieving a function of length `L` using fixed line windows of size `w` incurs three excess costs compared with a single exact symbol read: **excess code** outside the target (`k*w - L`), **extra rounds** repeating the entire prompt prefix (`(k-1)*(p+a)`), and **repeated history** as earlier windows are re-billed on every later turn (`k*(k-1)/2 * (a+w)`).
+
+## Main Results: Lower Cost Across Both Benchmarks
+
+The authors test SWElsp with three backbone models (`DeepSeek-V4-Flash`, `DeepSeek-V4-Pro`, and `GPT-5.5`) across two distinct repository-level tasks: **SWE-bench Multilingual** (300 issue-fixing instances) and **SWE-QA** (144 code-QA questions on Streamlink, Reflex, and Conan).
+
+| Benchmark / Agent | Model | Baseline Pass@1 or Judge | SWElsp Pass@1 or Judge | Tokens Delta | API Cost Delta | Cost/Resolved Delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SWE-bench Multilingual (`Mini-SWE-Agent`) | V4-Flash | `70.7%` | **`71.0%`** (`+0.3`) | `-21.5%` | **`-21.3%`** | **`-21.6%`** |
+| SWE-bench Multilingual (`Mini-SWE-Agent`) | V4-Pro | `73.3%` | **`75.0%`** (`+1.7`) | `-18.2%` | **`-18.7%`** | **`-20.6%`** |
+| SWE-bench Multilingual (`Mini-SWE-Agent`) | GPT-5.5 | `71.7%` | **`72.7%`** (`+1.0`) | `-5.7%` | **`-10.1%`** | **`-11.4%`** |
+| SWE-QA (`OpenHands`) | V4-Flash | `8.93` | **`9.17`** (`+0.2`) | `-32.5%` | **`-29.6%`** | n/a |
+| SWE-QA (`OpenHands`) | V4-Pro | `8.76` | **`9.37`** (`+0.6`) | `-33.4%` | **`-20.2%`** | n/a |
+| SWE-QA (`OpenHands`) | GPT-5.5 | `9.04` | **`9.23`** (`+0.2`) | `-0.8%` | **`-19.8%`** | n/a |
+
+Four results jump off the page (Tables 1–2, Figures 3–5):
+
+1. **Consistent savings without accuracy loss:** On SWE-bench Multilingual, SWElsp cuts API cost by **10.1–21.3%** and cost per resolved task by **11.4–21.6%** while improving Pass@1 on all three models (`+0.3` to `+1.7` points). On SWE-QA, it is the *only* tested method that lowers cost (**-19.8% to -29.6%**) while lifting judge scores (`+0.2` to `+0.6`). By contrast, SWE-Pruner raises SWE-QA cost by **+13.7% to +29.2%**, and LocAgent raises it by **+35.6% to +132.3%**.
+2. **Lowest cost/resolved vs. Serena and AiderMap:** In OpenHands on SWE-bench Multilingual (Figure 5), SWElsp cuts combined search/read output by **20–27%** and lowers cost per resolved instance by **12.6–25.5%** across all three models. Serena and AiderMap *increase* cost per resolved on 5 of 6 model-tool cells—up to **+34.7%** (`$1.206` vs. `$0.895` vanilla on GPT-5.5 for Serena) and **+34.6%** (AiderMap on V4-Flash).
+3. **Bigger repos amplify the win (Figure 4):** As repository size grows, lexical `grep` returns more near-miss matches while symbol lookup stays a single call. Shell search output drops **33–51%** on SWE-bench and **78–80%** on SWE-QA; after counting SWElsp's own output, net search/read output still falls **17–40%** and **30–41%** respectively.
+4. **Even fewer cache-miss tokens matter (Table 2):** On GPT-5.5 SWE-QA, SWElsp actually takes `1.9` *more* rounds (`10.2` vs. `8.3`) and saves only `0.8%` total tokens, yet still cuts API cost by **19.8%** because cache-miss tokens fall **28.9%**—compact symbol reads keep the uncached working set smaller.
+
+![Comparison of SWElsp against Vanilla, Serena, and AiderMap on OpenHands SWE-bench Multilingual showing Pass@1, tokens, API cost, cost per resolved, and search/read output breakdown](/arxiv-visuals/arxiv-swelsp-symbol-indexed-coding-agents/fig5-tool-comparison.png)
+
+## Ablation Proof: Tools Alone Hurt, Hooks Unlock the Gain
+
+Table 3 is the paper's single most instructive lesson for agent builders. On `Mini-SWE-Agent` (SWE-bench Multilingual), stripping out the two output hooks (**Nav-only**) *damages* both models:
+
+| Configuration | V4-Flash Pass@1 | V4-Flash Tokens | V4-Flash $/Resolved | GPT-5.5 Pass@1 | GPT-5.5 Tokens | GPT-5.5 $/Resolved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vanilla | `70.7%` | `10.610M` | `$0.131` | `71.7%` | `0.417M` | `$0.733` |
+| **Nav-only** (tools, no hooks) | `65.7%` (`-5.0`) | `12.464M` (`+17.5%`) | `$0.166` | `67.0%` (`-4.7`) | `0.393M` | `$0.710` |
+| **Nav+Grep** (+ grep annotations) | `67.7%` | `10.005M` | `$0.135` | `68.3%` | `0.360M` | `$0.677` |
+| **Full SWElsp** (+ traceback hook) | **`71.0%`** | **`8.329M`** | **`$0.103`** | **`72.7%`** | `0.393M` | **`$0.650`** |
+
+- Adding **grep annotations** recovers `+2.0` / `+1.3` Pass@1 points and cuts tokens `-19.7%` (V4-Flash) and `-8.4%` (GPT-5.5) over Nav-only.
+- Adding the **traceback hook** lifts Pass@1 another `+3.3` / `+4.4` points, bringing **Full SWElsp** to **`-38.0%`** cost/resolved vs. Nav-only on V4-Flash (`$0.103` vs. `$0.166`).
+
+And the runtime overhead is tiny (Appendix C): median cold LSP startup across 44 repositories is **`4.9 s`** (full indexing median `15.6 s`, `4.2–5.1x` faster than LocAgent's preprocessing on SWE-QA), and output hooks add only **`~6 ms`** to a typical `grep` call (`0.16 s` cumulative median per task vs. `>750 s` task runtime).
+
+## Critical Reading & Boundaries
+
+- **Why keep text editing?** In preliminary runs (Appendix D), agents ignored symbol-level editing tools (like whole-function replacement) because changing one condition via a targeted diff patch is far cheaper than rewriting an entire function body. SWElsp smartly restricts symbols to *navigation*.
+- **Dynamic languages & broken environments:** Static LSP resolution struggles with runtime attribute injection, reflection, or containers missing dependencies; fallback to lexical search remains necessary.
+- **No multi-seed variance bands reported:** Each benchmark-model cell runs once, so small Pass@1 shifts (`-1.3` to `+1.7` points on several cells) should be read as "parity," while the consistent `10–30%` cost savings across both frameworks and all three models are the headline signal.
+
+## Takeaway
+
+The bottleneck in coding agent efficiency isn't *access* to program structure—it's **behavioral habit**. Agents cling to `grep` and bash tracebacks. If you bolt LSP tools onto the side, agents add them on top of shell calls and spend *more* tokens. If you annotate existing shell outputs inline with symbol addresses and attach failing function bodies automatically, symbol retrieval *replaces* exploratory guessing and cuts real API bills by **10–30%** with negligible latency.
+
+:::
+
+:::zh
+
+**论文：** [SWELSP: Symbol-Indexed Navigation for Efficient Coding Agents](https://arxiv.org/abs/2612.29124)  
+**作者：** Gwihwan Go, Yujue Wang, Chijin Zhou, Quan Zhang, Zhenpeng Chen, Yu Jiang（清华大学、华东师范大学）  
+**分类：** 人工智能（`cs.AI`）、多智能体系统（`cs.MA`）  
+**阅读范围：** arXiv 完整 HTML 与配套 PDF（第 1–8 节、表 1–3、图 1–5、附录 A–E）
+
+## 多给好工具，编程智能体反而更烧钱
+
+编程智能体最烧钱的地方往往不是改代码，而是逛仓库。
+每跑一次 `grep`、猜一个 100 行窗口去读、发现函数结尾被截断又补读一次——之前吐出的每一段无关代码都会留在对话历史里，在后续每一轮被反复当作输入词元计费（第 1、3 节）。
+
+最直觉的解法，是给智能体接上结构化代码导航工具（例如语言服务器 LSP 或仓库地图）。
+但清华大学与华东师范大学发表在 ICLR 2027 的 **SWElsp**，开篇就抛出一个很扎心的实测结果：**光把符号导航工具递给智能体，不仅不一定省钱，反而常常更贵、更容易做错题。**
+
+在 OpenHands 跑 SWE-bench Multilingual（300 题）时，社区非常热门的开源工具 **Serena**（约 2.96 万星）和 **AiderMap**（约 4.91 万星），在全部三个测试模型上都**推高了**总词元数和 API 成本：Serena 在 GPT-5.5 上贵了 **+34.1%**，AiderMap 在 DeepSeek-V4-Flash 上贵了 **+44.5%**。
+原因非常朴素——智能体还是习惯先跑 `grep` 和按行读取，符号工具只是被**额外叠加**在旧流程外面，并没有替代旧探索（第 5.3 节、图 5）。
+
+## SWElsp 的核心解法：先用输出钩子改写旧习惯
+
+SWElsp 直接复用标准语言服务器协议（LSP，底层借用 Serena 的 `solidlsp` 启动语言服务器，附录 A），既不用额外训练裁剪小模型，也不用为每种语言单独维护代码图管线。
+它把三个符号导航工具和两个 Bash 后置钩子绑在一起（第 4 节、图 2）：
+
+1. **三个符号导航工具（`get_code_overview`、`read_def`、`find_refs`）：** 文件大纲只列符号树与行号范围、不吐函数体；`read_def` 一次性按符号边界完整读取目标定义；`find_refs` 把所有语义引用按文件和所属函数分组返回，直接看清谁在调用它。
+2. **`grep` 输出钩子：** 每次 `grep` 或 `rg` 返回匹配行时，钩子自动把行号映射回最小外层符号，把 `sessions.py:602` 原地改写成 `sessions.py:602 [Session.get]`。智能体拿到的直接就是符号地址，不用再猜读哪几行。
+3. **报错堆栈钩子：** 测试或命令报错时，钩子不仅给每一帧堆栈标注所属符号地址，还会自动附带出错测试和相关函数的完整源码定义。
+
+![SWElsp 总体架构图：符号分析后端、输出增强钩子与符号索引导航工具](/arxiv-visuals/arxiv-swelsp-symbol-indexed-coding-agents/fig2-overview.png)
+
+论文第 3 节用一个固定窗口成本模型把省钱机理拆得很透（公式 4）：用固定窗口 `w` 去读长度为 `L` 的目标函数，相比按符号边界一次读完，多出了三笔冤枉开销——**窗口外的多余代码**、**多出来几轮重复携带提示词前缀**，以及**越来越长的历史对话反复计费**。
+
+## 核心结果：两个基准全面省钱，且打赢 Serena 与 AiderMap
+
+作者在三个骨干模型（`DeepSeek-V4-Flash`、`DeepSeek-V4-Pro`、`GPT-5.5`）和两类仓库级任务上做了全面评估：**SWE-bench Multilingual**（300 道修复题）与 **SWE-QA**（144 道代码问答题，覆盖 Streamlink、Reflex、Conan）。
+
+| 基准 / 框架 | 模型 | 基线通过率 / 评分 | SWElsp 通过率 / 评分 | 词元变化 | API 成本变化 | 单题解决成本变化 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SWE-bench Multilingual（`Mini-SWE-Agent`） | V4-Flash | `70.7%` | **`71.0%`**（`+0.3`） | `-21.5%` | **`-21.3%`** | **`-21.6%`** |
+| SWE-bench Multilingual（`Mini-SWE-Agent`） | V4-Pro | `73.3%` | **`75.0%`**（`+1.7`） | `-18.2%` | **`-18.7%`** | **`-20.6%`** |
+| SWE-bench Multilingual（`Mini-SWE-Agent`） | GPT-5.5 | `71.7%` | **`72.7%`**（`+1.0`） | `-5.7%` | **`-10.1%`** | **`-11.4%`** |
+| SWE-QA（`OpenHands`） | V4-Flash | `8.93` | **`9.17`**（`+0.2`） | `-32.5%` | **`-29.6%`** | 不适用 |
+| SWE-QA（`OpenHands`） | V4-Pro | `8.76` | **`9.37`**（`+0.6`） | `-33.4%` | **`-20.2%`** | 不适用 |
+| SWE-QA（`OpenHands`） | GPT-5.5 | `9.04` | **`9.23`**（`+0.2`） | `-0.8%` | **`-19.8%`** | 不适用 |
+
+四个数字非常醒目（表 1–2、图 3–5）：
+
+1. **稳定省钱且不掉点：** 在 SWE-bench Multilingual 上，SWElsp 把 API 成本降了 **10.1%–21.3%**，单题解决成本降了 **11.4%–21.6%**，同时三个模型的 Pass@1 全部小幅上升（`+0.3` 到 `+1.7` 个百分点）。在 SWE-QA 上，它是**唯一**真正降成本的方法（**-19.8% 到 -29.6%**），而且裁判分全部上涨；反观 SWE-Pruner 反而涨价 **+13.7% 到 +29.2%**，LocAgent 涨价 **+35.6% 到 +132.3%**。
+2. **全面领先 Serena 和 AiderMap：** 在 OpenHands 跑 SWE-bench Multilingual 时（图 5），SWElsp 把总搜索/读取输出砍掉 **20%–27%**，单题解决成本降 **12.6%–25.5%**；而 Serena 和 AiderMap 在 6 个组合里有 5 个都让单题成本变贵，最高涨到 **+34.7%**（Serena 在 GPT-5.5 上从 `$0.895` 升到 `$1.206`）和 **+34.6%**（AiderMap 在 V4-Flash 上）。
+3. **仓库越大越划算（图 4）：** 代码库越大，文本 `grep` 命中的噪音越多，而符号定位始终是一次调用。Shell 搜索输出在 SWE-bench 上骤降 **33%–51%**，在 SWE-QA 上骤降 **78%–80%**；把 SWElsp 自身的输出算进去，净降幅仍有 **17%–40%** 和 **30%–41%**。
+4. **缓存未命中词元同样关键（表 2）：** GPT-5.5 在 SWE-QA 上其实多走了 `1.9` 轮（`10.2` vs. `8.3`），总词元只少 `0.8%`，但因为缓存未命中词元少了 **28.9%**，最终 API 成本还是省了 **19.8%**。
+
+![OpenHands 在 SWE-bench Multilingual 上对比 Vanilla、SWElsp、Serena 与 AiderMap 的通过率、词元、API 成本与搜索读取输出占比](/arxiv-visuals/arxiv-swelsp-symbol-indexed-coding-agents/fig5-tool-comparison.png)
+
+## 消融实验：只给工具会翻车，加上钩子才起飞
+
+表 3 是整篇论文对智能体工程师最有启发的一张表。
+在 `Mini-SWE-Agent` 上，把两个输出钩子拆掉（**Nav-only**），两个模型的表现**全都比裸跑更差**：
+
+| 配置 | V4-Flash Pass@1 | V4-Flash 词元 | V4-Flash 单题成本 | GPT-5.5 Pass@1 | GPT-5.5 词元 | GPT-5.5 单题成本 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vanilla（裸跑） | `70.7%` | `10.610M` | `$0.131` | `71.7%` | `0.417M` | `$0.733` |
+| **Nav-only**（只给工具，无钩子） | `65.7%`（`-5.0`） | `12.464M`（`+17.5%`） | `$0.166` | `67.0%`（`-4.7`） | `0.393M` | `$0.710` |
+| **Nav+Grep**（加 grep 注解） | `67.7%` | `10.005M` | `$0.135` | `68.3%` | `0.360M` | `$0.677` |
+| **Full SWElsp**（再加堆栈钩子） | **`71.0%`** | **`8.329M`** | **`$0.103`** | **`72.7%`** | `0.393M` | **`$0.650`** |
+
+- 加上 **`grep` 注解钩子**，两个模型立刻找回 `+2.0` 和 `+1.3` 个百分点，词元相对 Nav-only 下降 **19.7%** 和 **8.4%**。
+- 再加上**报错堆栈钩子**，Pass@1 继续涨 `+3.3` 和 `+4.4` 个百分点，V4-Flash 的单题解决成本相对 Nav-only 直接砍掉 **38.0%**（`$0.103` vs. `$0.166`）。
+
+而且运行开销小到可以忽略（附录 C）：44 个仓库的 LSP 冷启动中位数只要 **`4.9 秒`**（全量索引中位数 `15.6 秒`，比 LocAgent 快 `4.2–5.1 倍`）；单次 `grep` 钩子只多 **`约 6 毫秒`**（整题累计中位数 `0.16 秒`，而任务总耗时中位数超过 `750 秒`）。
+
+## 批判性阅读与边界
+
+- **为什么不把符号也用来改代码？** 附录 D 提到，初步实验发现智能体几乎不用“整函数替换”这类符号编辑接口——只改一个条件时，打一行补丁远比重写整个函数省事。所以 SWElsp 明智地把符号限定在**导航**环节。
+- **动态语言与缺依赖环境：** 遇到运行时动态挂载属性、反射调用或容器缺少依赖时，静态 LSP 解析会失效，仍然需要退回文本搜索和执行反馈。
+- **未报告多种子置信区间：** 每个模型配置只跑了一轮，小幅的 Pass@1 涨跌（如 `-1.3` 到 `+1.7` 个百分点）更适合解读为“效果持平”，而跨框架、跨模型一致的 **10%–30%** 成本下降才是核心结论。
+
+## 启发
+
+编程智能体省不省钱，卡点从来不是“有没有结构化工具”，而是**能不能改掉它的默认路径**。
+模型天生爱用 `grep` 和报错堆栈；如果把 LSP 工具挂在旁边当备选，它只会多调用一次工具、账单反而更贵。
+把符号地址原地注入它本来就要看的 `grep` 输出，并在报错时顺手附上出错函数体——让精准导航**无缝接管**盲搜，才是立竿见影降本 **10%–30%** 的工程正道。
+
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.29124 (sha256: b7ef74bfdce19d20409b6febc91edd878df3e330e77e0ec42affb2a734ed46e7); companion PDF https://arxiv.org/pdf/2612.29124 (sha256: bfb5f56d971d1f2216fb37ae330804a429fdac536d86518afb742ae5763af070) */}
