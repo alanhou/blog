@@ -1,0 +1,228 @@
+---
+title:
+  en: "ATOM: Surprise-Driven Adaptive Tokenization Cuts 3D Tokens by 5.5x"
+  zh: "白墙少切，桌椅多切"
+description:
+  en: "ATOM learns without labels to merge uniform 3D surfaces into a few large tokens and split complex object boundaries into many, cutting ScanNet tokens by 5.5x and GFLOPs by 5.7x vs. Volt-B with competitive segmentation and QA."
+  zh: "ATOM 不靠人工标注，在三维点云里按“预测变化”切分语义词元：整面地板和桌面合成少数大块，桌椅细节处切细。在 ScanNet 上比 Volt-B 少用 5.5 倍词元和 5.7 倍算力，分割、定位与问答表现依然能打。"
+date: 2026-12-20T18:06:04+08:00
+paperDate: 2026-12-17
+tags: ["arxiv", "ai", "cs.cv", "3d-vision", "tokenization", "masked-autoencoder", "point-cloud"]
+image: "/arxiv-visuals/arxiv-atom-adaptive-3d-tokens.png"
+---
+
+:::en
+**Paper**: [2612.29421](https://arxiv.org/abs/2612.29421) — Tokens Where it Matters: Surprise-Driven Adaptive Tokenization for 3D Masked Autoencoding  
+**Authors**: Tommaso Galliena, Austin T. Wang, Angel X. Chang (Italian Institute of Technology; Simon Fraser University)  
+**Categories**: Computer Vision (`cs.CV`), Artificial Intelligence (`cs.AI`), Computation and Language (`cs.CL`)  
+**Reading scope**: Full arXiv HTML read (Sections 1–6, Appendix A–C, Tables 1–9; math expressions extracted from HTML `alttext`). Figures 1, 2, and 16 captions reviewed; Figures 1 and 2 visually inspected directly from the HTML PNG assets. Companion PDF (`22.1 MB`) downloaded and hashed.
+
+## The Problem
+
+Picture a 3D scan of an ordinary dining room: a wide flat floor, blank walls, a rectangular tabletop, and a cluster of chairs tucked around it. When a modern 3D transformer reads that point cloud, it first chops the room into patches called **tokens** — just as a language model splits text into word pieces.
+
+Today's standard 3D tokenizers do that chopping purely by geometry. **Farthest Point Sampling plus kNN** (used in Point-MAE) drops evenly spaced anchor points across the room and groups nearby points around each anchor. **Voxelization** (used in Volt) lays a fixed 3D grid over the room. **Serialization** (used in Point Transformer v3) threads points along a space-filling curve and slices fixed-length windows.
+
+On the dining room scan (Figure 1), all three methods spend most of their budget on empty geometry: floors and walls account for 60% of scene voxels, and fixed tokenizers give them **58–63%** of all tokens (Table 3). The flat tabletop gets diced into dozens of tiny tiles, while boundaries between the chair back and the table edge are smeared across mixed tokens. Meanwhile, cutting the total token budget hurts small objects and blurs boundaries.
+
+The authors ask a simple question: **can a 3D encoder learn where to spend tokens from the scene itself, with zero labels, before the transformer ever runs?** Their answer is **ATOM** (Adaptive TOkens for Masked autoencoding) — a label-free tokenizer inspired by Byte Latent Transformer that puts token boundaries where a lightweight predictor's guesses suddenly change, paired with a masked autoencoder that avoids positional shortcuts.
+
+![Comparison of Point-MAE, Volt, and ATOM tokenizations on a ScanNet dining room scan](/arxiv-visuals/arxiv-atom-adaptive-3d-tokens/fig1-teaser.png)
+
+## The Explanation
+
+ATOM splits the problem into three connected stages (Figure 2): build a label-free **surprise-guided tokenizer**, pretrain a transformer encoder on those variable-sized tokens with **independent voxel masking**, and attach lightweight heads for downstream 3D tasks.
+
+### 1. Finding semantic boundaries without labels
+
+Think of a tile-setter inspecting that dining room blindfolded, one small circle at a time. You hide a `10 cm`-radius ball of points and ask a tiny `3.25M`-parameter sparse 3D U-Net (the **surprise model**) to predict each hidden point's color (as a diagonal Gaussian) and surface normal (as a von Mises–Fisher distribution) from its visible surroundings (Section 3.1.1, Appendix A.4).
+
+Inside the flat tabletop or a blank wall, neighboring hidden points share the same surrounding context, so the model predicts almost the same color and normal for all of them. Right where the chair edge meets the table, or where a wall meets the cabinet, the context shifts sharply — so the model's *predictions* jump from one point to the next.
+
+Crucially, ATOM does **not** use raw prediction error as its boundary signal. Real scans are noisy; lighting glare, sensor jitter, and fine surface texture all cause high error even in the middle of a single flat table. Instead, ATOM measures **predictive change** (`pc`): how much the model's predicted color and normal distributions differ between a point and its `K = 16` nearest neighbors. It combines the rank-normalized predictive change with raw **normal variation** (`nv`, the average angle between neighboring surface normals) to form a single **surprise score** per point.
+
+During tokenization, the frozen surprise model runs random masking passes until every point has been hidden twice, averages the predictions, scores every point, and passes the room to a **graph-based merging** algorithm (Section 3.1.2). Starting with every point as its own region, edges between neighbors are merged whenever their surprise weight sits below a base threshold (`tau_low = 0.1`), with **hysteresis** allowing small regions to keep merging up to a higher cap (`tau_high = 0.5`, scaled by a constant `c` over region size). Finally, thin boundary ridges and regions smaller than `m` points are folded into their most similar neighbor.
+
+On the dining room scan in Figure 1, the result is striking: **the entire tabletop becomes a single blue token, the open floor becomes one broad yellow token, and dense small tokens cluster along the chairs, legs, and shelves.**
+
+![ATOM three-stage architecture: surprise-guided tokenizer, independent voxel masked autoencoder, and downstream heads](/arxiv-visuals/arxiv-atom-adaptive-3d-tokens/fig2-architecture.png)
+
+### 2. Pretraining without positional shortcuts
+
+Once tokens can be any shape and size, training a **masked autoencoder (MAE)** hits a classic 3D trap: **positional leakage**. If you mask whole tokens and tell the decoder where those tokens used to sit, the token boundaries and centroids themselves practically give away the hidden geometry. The encoder stops learning rich semantics and leans on location clues.
+
+ATOM's fix is disarmingly simple (Section 3.2, Figure 2B): **mask `40 cm` voxels randomly (40% of the scene), completely independent of the tokens — including empty voxels — and run the tokenizer only on the remaining visible points.** Because the tokenizer never sees the hidden voxels, no token boundary leaks what was inside them.
+
+To prevent the decoder from memorizing the voxel grid's alignment, ATOM applies random grid rotations (`0–360°`), cell-size jitter (`0.36–0.44 m`), origin offsets, and padding (Table 5). A Volt-B transformer encoder processes the visible tokens (each summarized by a `0.5M`-parameter intra-token attention pooler with 3D RoPE at token centroids), and a 4-layer decoder predicts occupancy (truncated unsigned distance), RGB color, and surface normal for an `8 × 8 × 8` sub-voxel grid (`5 cm` resolution) inside each masked `40 cm` voxel.
+
+### 3. What the numbers show
+
+Across four benchmarks in semantic segmentation (Table 1, ScanNet average per scene):
+
+- **Volt-B** (fixed voxels): `4,483` GFLOPs, `9.28` GiB memory, `8.7k` tokens -> ScanNet20 `80.5`, ScanNet200 `40.0`, ScanNet++ `49.5` mIoU.
+- **ATOM (`c = 0.5, m = 10`)**: `793` GFLOPs (**`5.7×` fewer** than Volt-B), `1.71` GiB memory, `1,578` tokens (**`5.5×` fewer**) -> ScanNet20 `77.4`, ScanNet200 `36.1`, ScanNet++ `47.2`, S3DIS Area 5 `74.7` mIoU.
+- **ATOM (`c = 1.0, m = 20`)**: `556` GFLOPs, `1.43` GiB, `728` tokens -> ScanNet20 `76.8`, ScanNet200 `35.6`, ScanNet++ `46.9`, S3DIS Area 5 **`76.1`** mIoU.
+- **ATOM (`c = 1.0, m = 50`)**: `467` GFLOPs, `1.40` GiB, **`336` tokens** -> ScanNet20 `74.9`, ScanNet200 `33.7`, ScanNet++ `44.8`, S3DIS Area 5 `73.4` mIoU.
+
+On ScanNet20, ATOM lags Volt-B by `3.1` points at `c = 0.5, m = 10`, and trails larger-data self-distillation encoders like Sonata (`79.4`, `140k` tokens) and Utonia (`81.1`, `140k` tokens). Yet it beats the previous MAE baseline **MPL-MAE** (`66.1` mIoU at `10,179` GFLOPs) and stays competitive with **GitMerge3D** (`78.9` ScanNet20, `30.9` ScanNet200, `28k` tokens) while reducing tokens *before* the encoder rather than inside it.
+
+When paired with a 2D vision-language model (Table 2, Table 6), efficiency pays off cleanly. With **Qwen2.5-VL-7B** trained identically as a frozen 3D encoder (Table 6), ATOM beats Volt on every metric — ScanRefer `@0.25` **`62.2`** vs. `58.7`, `@0.50` **`50.1`** vs. `47.3`, ScanQA CIDEr **`88.6`** vs. `82.0`, SQA3D EM **`55.1`** vs. `54.6` — while cutting query compute from `25.8k` to **`16.8k`** GFLOPs. (The 3D encoder itself uses just `570` GFLOPs and `1.60` GiB; the VLM accounts for the remaining `16.3k` GFLOPs.)
+
+On **54 ScanNet test scans** (Table 3), at the exact same token count (`265` tokens per scan):
+- **Purity** (points sharing the token's majority instance): ATOM **`92.5%`** vs. FPS `84.6%`.
+- **Small-object recall** (objects under `1,000` voxels, `~0.4 m²`): ATOM **`91.9%`** vs. FPS `77.9%`.
+- **Boundary precision**: ATOM **`23.2%`** — **double** the best fixed tokenizer (`11.6%` max across Felzenszwalb/Volt/PTv3/FPS).
+- **Low-variability share** (floors and walls, which are 60% of voxels): ATOM **`29%`** vs. FPS `62%` and Volt `59%`.
+- **Complex-to-simple object ratio**: ATOM **`2.2×`** vs. `0.7×` for *every* fixed tokenizer.
+
+### 4. Three genuinely surprising findings
+
+1. **Ablations confirm the surprise model matters beyond raw color.** Replacing predictive change with raw neighbor color change (Table 8) drops purity by **`8.6–12.5` points** (`94.0` to `85.4` at `c=0.5, m=10`; `92.7` to `80.2` at `c=1, m=50`). Using predictive change *alone* without normals collapses purity to `58.7`, and using normals *alone* drops it to `83.6` (Table 4). Both signals pull real weight.
+2. **Bigger ATOM tokens get *stronger* at linear probing — the exact opposite of voxels (Figure 12, Section B.3).** When you coarsen fixed voxel grids, each giant cube mixes chairs, floor, and air, so linear probe mIoU drops. When you raise ATOM's merge threshold to create *fewer, larger* tokens, linear probe mIoU actually **rises**, because each big token cleanly matches a whole coherent object.
+3. **The best masking ratio is `40%`, lower than the usual `60%` (Figure 13, Appendix C).** Because ATOM uses large `40 cm` block-like voxels and compresses scenes into far fewer tokens, hiding 60% leaves too little visible evidence to infer the missing geometry.
+
+## Core Concepts
+
+- **Predictive change vs. prediction error**: A dining table with glossy wood grain or harsh sunlight triggers high *prediction error* everywhere inside the table. Measuring how much the model's *prediction changes* between adjacent points filters out uniform noise and isolates true transitions — like where the tabletop stops and the empty space above a chair begins.
+- **Hysteresis merging (`c`, `m`)**: Without hysteresis, small noisy patches near an edge stay splintered forever. Hysteresis lets tiny regions merge more aggressively at first (up to `tau_high = 0.5`), then tightens the rule as regions grow large (`tau_low = 0.1`). Raising `m` merges small leftovers into neighbors, cleanly trading fine detail for a `4–6×` drop in token count (Figure 10).
+- **Independent voxel masking**: Masking *before* tokenization ensures that token shapes never whisper the shape of what was removed. Table 9 shows linear probe mIoU moves from `45.4` (token mask) to `50.4` (independent voxel mask) on ScanNet20 — though `token mask + voxel decode` reaches `50.0` (`14.6` vs. `14.3` on ScanNet200), showing that the voxel *reconstruction target* carries much of the gain alongside independent masking.
+- **Why not "equal surprise per token"?** The authors tested allocating seeds so every token holds equal total surprise (Appendix A.1). It failed because fixing a token budget forces the floor alone to swallow `129` tokens per scan (`41%` on floors and walls, vs. `33%` in ATOM). Graph merging stops only when content changes, so the scene itself sets the token count.
+
+## The Insight
+
+Fixed 3D tokenizers treat empty geometry and semantic detail as equally expensive. By turning a small self-supervised predictor's **spatial gradient of surprise** into token boundaries *before* encoding — and keeping the MAE mask strictly independent of those boundaries — you can let uniform surfaces collapse into a handful of tokens and preserve compute for object edges. The payoff is not a new record on ScanNet20 mIoU; it is keeping competitive accuracy while slashing tokens and encoder FLOPs by more than `5×` on a single 4-GPU rig (`4× L40S`, `3.3` days for pretraining).
+
+## A Critical Reading
+
+- **What works and is well-evidenced:** The controlled ScanNet coherence suite (Table 3), raw-color vs. surprise ablations (Table 8), S3DIS check against Felzenszwalb (avoiding ScanNet's annotation bias, where Felzenszwalb was used to build ground-truth segments: `72.5` vs. `73.0` mIoU on S3DIS), and identical Volt vs. ATOM VLM finetuning (Table 6) directly support the core claim.
+- **Flat objects on walls remain a real blind spot:** Picture frames, thin doors, and plates sitting flush on tables share nearly identical surface normals with their background. As Figure 16 shows, the surprise model sometimes merges a picture frame straight into the wall; Figure 8 confirms flat wall/floor objects are the main category where voxelization still beats ATOM.
+- **Hidden inference overhead in the tokenizer:** Table 1 counts transformer encoder FLOPs and memory, not the multi-pass surprise model run required to mask every point twice before encoding. The authors acknowledge this limitation in Section 5 ("requires additional compute to process the scene multiple times") and leave faster single-pass tokenization for future work.
+- **Harder to decode large irregular tokens:** Because a single token can cover hundreds of points across an entire tabletop, sub-token segmentation requires a dedicated fragment decoder (Section A.3). At the raw segmentation ceiling, ATOM (`77.4` ScanNet20) still trails Volt-B (`80.5`) and much larger-data encoders like Utonia (`81.1`).
+- **Scope note on reading:** Full HTML text, tables, and Appendix A–C were read directly, and Figures 1 and 2 were visually inspected. The `22.1 MB` companion PDF was downloaded and hashed; formulas were verified from HTML `alttext` rather than PDF visual layout.
+
+## What You Can Use
+
+1. **Audit your token allocation before scaling your 3D backbone:** Measure what fraction of your tokens sit on floors, walls, or sky. If 60% of your compute is spent rereading flat planes, switching to a **content-adaptive pre-encoder tokenizer** cuts memory and FLOPs immediately — letting you train on 4 modest GPUs instead of an oversized cluster.
+2. **Don't rely on raw prediction error for unsupervised boundary detection:** If you adopt surprise-based chunking in 3D, video, or audio, compare **neighboring model predictions** (predictive change) rather than raw reconstruction error so sensor noise and texture don't fragment uniform objects.
+3. **Decouple the mask grid from token boundaries in masked pretraining:** Whenever tokens vary in shape or size, mask in the raw spatial domain *first*, randomize the grid alignment, and decode onto fixed sub-cells. That single change removes the easiest positional shortcut without adding auxiliary contrastive losses.
+:::
+
+:::zh
+**论文**: [2612.29421](https://arxiv.org/abs/2612.29421) — Tokens Where it Matters: Surprise-Driven Adaptive Tokenization for 3D Masked Autoencoding  
+**作者**: Tommaso Galliena, Austin T. Wang, Angel X. Chang（意大利理工学院；西蒙菲莎大学）  
+**分类**: 计算机视觉（`cs.CV`）、人工智能（`cs.AI`）、计算与语言（`cs.CL`）  
+**阅读范围**: 已完整阅读 arXiv HTML 正文与附录（第 1–6 节、附录 A–C、表 1–9；数学符号提取自 HTML `alttext`）。已直接查看并核验原文图 1 与图 2 的 PNG 原图；图 16 结合图注与正文分析。配套 PDF（`22.1 MB`）已下载并校验哈希。
+
+## 问题
+
+想象一次普通餐厅的三维扫描：一大片平坦的地板、光秃秃的墙壁、一张长方形餐桌，以及围在桌边的几把椅子。
+现代三维 Transformer 在读取这团点云之前，得先像大模型分词那样，把场景切成一个个**词元（token）**。
+
+现有的主流做法全靠几何规则硬切。
+**最远点采样加近邻（FPS + kNN，如 Point-MAE）**在空间里均匀撒锚点，各圈一批邻居。
+**体素化（如 Volt）**直接套上一张固定三维网格。
+**序列化（如 Point Transformer v3）**沿空间填充曲线拉成一维序列再等长切断。
+
+套到那间餐厅上（图 1），结果非常浪费：地板和墙体只占体素的 60%，固定切法却把 **58%–63%** 的词元全砸在了上面（表 3）。
+平坦桌面被切成几十块碎砖，椅背和桌沿的交界处反而被糊进了同一个跨界词元里。
+一旦强行压低词元总数，小物体就被大块吞掉，边界也跟着发虚。
+
+作者问了一个很实在的问题：**能不能在完全不用人工标注的前提下，让三维编码器自己看懂哪里变化大、哪里平淡无奇，把词元花在刀刃上？**
+他们给出的答案叫 **ATOM**（Adaptive TOkens for Masked autoencoding）——灵感来自字节级潜空间 Transformer（BLT），先用一个轻量模型找出“预测突然转弯”的地方，只在那里下刀切词元，再用掩码自编码器学出干净的表征。
+
+![Point-MAE、Volt 与 ATOM 在 ScanNet 餐厅扫描上的词元切分对比](/arxiv-visuals/arxiv-atom-adaptive-3d-tokens/fig1-teaser.png)
+
+## 翻译
+
+ATOM 分为紧扣的三步（图 2）：先做无标注的**惊喜度引导分词器**，再用**独立体素掩码**训练掩码自编码器，最后接上轻量任务头做分割、定位和问答。
+
+### 一、不用标注，靠“预测突然变脸”找边界
+
+把分词过程想成一个蒙着眼睛的瓷砖工在查验那间餐厅。
+每次随机遮住一个半径 `10 厘米` 的小球区域，让一个只有 `325 万` 参数的稀疏三维 U-Net（**惊喜度模型**）根据周围可见点，去预测被遮住点的颜色（高斯分布）和表面法向量（von Mises–Fisher 分布）（第 3.1.1 节、附录 A.4）。
+
+在光洁桌面或白墙中间，相邻被遮点看到的上下文几乎一样，模型对它们的预测也就差不多。
+可一旦走到桌沿和椅背的交界处，两边上下文瞬间换样，模型的*预测值*就会从上一个点突然跳到下一个点。
+
+最关键的设计在于：ATOM **不用预测误差本身**当边界信号。
+真实扫描里有反光、传感器噪声和木纹细节，就算在一张平整桌子的正中间，误差也可能不小。
+相反，ATOM 计算的是**预测变化（`pc`）**：同一个点和它最近 `16` 个邻居之间，模型预测出的颜色与法向分布到底差了多少。
+再把这份经过场景内排名归一化的变化，和点云原始的**法向夹角变化（`nv`）**合在一起，得到每个点的**惊喜度得分**。
+
+实际分词时，冻结的惊喜度模型多轮随机遮挡，直到每个点至少被遮住两次，取平均预测算出惊喜度，再交给**图合并算法**（第 3.1.2 节）。
+一开始每个点自成一派；只要相邻区域之间的惊喜度边权低于基础阈值（`tau_low = 0.1`），就合并成一块。
+为了防止边缘碎成渣，算法还引入了**滞回阈值**：区域还小时放宽标准，最高可放到 `tau_high = 0.5`（随常数 `c` 和区域点数动态收紧）。
+最后，把细碎的边界带和点数少于 `m` 的小块并进最像的邻居。
+
+回到那间餐厅（图 1），效果肉眼可见：**整张桌面合成为一整块蓝色词元，整片开阔地板合成为一大块黄色词元，密密麻麻的小词元全都聚在了椅子、桌腿和货架边缘。**
+
+![ATOM 三阶段架构：惊喜度引导分词器、独立体素掩码自编码器与下游微调](/arxiv-visuals/arxiv-atom-adaptive-3d-tokens/fig2-architecture.png)
+
+### 二、不靠位置捷径做自监督预训练
+
+词元变得有大有小之后，训练**掩码自编码器（MAE）**立刻会撞上三维视觉的老毛病：**位置泄露**。
+如果你直接按词元整块遮挡，再把被遮词元的中心坐标和形状交给解码器，它光靠几何轮廓就能猜个七七八八，编码器根本不用认真学语义。
+
+ATOM 的解法非常干脆（第 3.2 节、图 2B）：**先在原始空间里随机遮住 40% 的 `40 厘米` 大体素（包括空体素），完全不管词元长什么样，然后只对剩下的可见点重新跑分词器。**
+分词器压根没见过被遮住的点，边界自然也就没法“剧透”里面的内容。
+
+为了防止解码器背下网格对齐规律，训练时还会对体素网格做随机旋转（`0–360°`）、边长抖动（`0.36–0.44 米`）、原点偏移和边缘填充（表 5）。
+编码器复用 Volt-B 架构（每个词元内部用 `50 万` 参数的注意力池化压缩成向量，中心坐标通过 3D RoPE 注入），4 层解码器则在每个被遮 `40 厘米` 体素内，重建 `8 × 8 × 8` 子体素网格（`5 厘米` 精度）的占据距离、RGB 颜色和法向量。
+
+### 三、数据表现与三个反直觉发现
+
+在四项语义分割基准上（表 1，ScanNet 单场景平均值）：
+
+- **Volt-B**（固定体素）：`4,483` GFLOPs、`9.28` GiB 显存、`8.7k` 词元 → ScanNet20 `80.5`、ScanNet200 `40.0`、ScanNet++ `49.5` mIoU。
+- **ATOM（`c = 0.5, m = 10`）**：`793` GFLOPs（比 Volt-B **少 `5.7 倍`**）、`1.71` GiB 显存、`1,578` 词元（**少 `5.5 倍`**）→ ScanNet20 `77.4`、ScanNet200 `36.1`、ScanNet++ `47.2`、S3DIS Area 5 `74.7` mIoU。
+- **ATOM（`c = 1.0, m = 20`）**：`556` GFLOPs、`1.43` GiB、`728` 词元 → ScanNet20 `76.8`、ScanNet200 `35.6`、ScanNet++ `46.9`、S3DIS Area 5 **`76.1`** mIoU。
+- **ATOM（`c = 1.0, m = 50`）**：`467` GFLOPs、`1.40` GiB、**`336` 词元** → ScanNet20 `74.9`、ScanNet200 `33.7`、ScanNet++ `44.8`、S3DIS Area 5 `73.4` mIoU。
+
+实话实说，ATOM 在 ScanNet20 上比 Volt-B 低 `3.1` 分，也不及用更大数据量自蒸馏的 Sonata（`79.4`，`140k` 词元）和 Utonia（`81.1`，`140k` 词元）。
+但它明显强过此前的 MAE 基线 **MPL-MAE**（`66.1` mIoU、`10,179` GFLOPs），和同样主打减少词元的 **GitMerge3D**（ScanNet20 `78.9`、ScanNet200 `30.9`、`28k` 词元）互有胜负——而且 ATOM 在*进编码器之前*就把词元压了下来，不像后段合并那样先花完算力再省。
+
+一旦接到二维视觉语言模型里做三维定位和问答（表 2、表 6），这套省算力的优势就更明显了。
+在完全一致的 **Qwen2.5-VL-7B** 冻结编码器对比下（表 6），ATOM 全面击败 Volt：ScanRefer `@0.25` **`62.2`** vs `58.7`、`@0.50` **`50.1`** vs `47.3`、ScanQA CIDEr **`88.6`** vs `82.0`、SQA3D 精确匹配 **`55.1`** vs `54.6`，同时把单次查询总算力从 `25.8k` 降到 **`16.8k`** GFLOPs（其中三维编码器本身只占 `570` GFLOPs 和 `1.60` GiB）。
+
+在 **54 个 ScanNet 测试场景**的词元体检中（表 3），同样只给 **`265` 个词元**：
+- **纯度**：ATOM **`92.5%`** vs FPS `84.6%`。
+- **小物体召回**（小于 `1,000` 体素，约 `0.4 平方米`）：ATOM **`91.9%`** vs FPS `77.9%`。
+- **边界精确率**：ATOM **`23.2%`**，是其他所有切分器最高值（`11.6%`）的**两倍**。
+- **低变化表面占比**（地板与墙体占体素的 60%）：ATOM 仅 **`29%`**，FPS 高达 `62%`，Volt 为 `59%`。
+- **复杂与简单物体词元比**：ATOM 为 **`2.2 倍`**，而所有固定切分器都是 **`0.7 倍`**。
+
+还有三个很有意思的发现：
+
+1. **消融证实，惊喜度模型比原始颜色差管用得多。** 把预测变化换成邻点原始颜色差（表 8），纯度直接掉 **`8.6–12.5` 分**（`c=0.5, m=10` 下从 `94.0` 跌到 `85.4`）。只留预测变化不用法向，纯度塌到 `58.7`；只留法向不用预测变化，跌到 `83.6`（表 4）。两项缺一不可。
+2. **词元越大，线性探测反而越强——和体素正好相反（图 12、附录 B.3）。** 放大固定体素会让不同物体混在一个方块里，线性探测 mIoU 一路下滑；可提高 ATOM 的合并阈值、把词元做得*更大更少*时，线性探测 mIoU 反而**往上涨**，因为大词元越发贴合完整物体。
+3. **最佳遮挡比例是 `40%`，比惯常的 `60%` 更低（图 13、附录 C）。** 因为 ATOM 词元本来就大，`40 厘米` 体素一块遮走的信息太多，遮到 60% 反而让解码器无从下手。
+
+## 核心概念
+
+- **预测变化 ≠ 预测误差**：餐桌木纹或反光会让整张桌面内部的*预测误差*都很高。改看相邻点之间的*预测变化*，就能滤掉均匀噪声，只抓住真正语义跳变的边缘——比如桌沿突然断掉、底下露出椅子腿的地方。
+- **滞回合并（`c` 与 `m`）**：没有滞回，边界附近的小噪点就会碎成一团。先对小块放宽阈值（最高到 `tau_high = 0.5`），块大了再收紧（`tau_low = 0.1`），最后用 `m` 把零碎小块收编进邻居。把 `m` 从 `10` 调到 `50`，总词元数立刻压到 `1/4–1/6`（图 10）。
+- **独立体素掩码**：先遮挡再分词，杜绝词元形状泄露答案。表 9 显示，ScanNet20 线性探测 mIoU 从直接遮词元的 `45.4` 升到 `50.4`；不过“遮词元 + 体素解码”也能拿到 `50.0`（ScanNet200 上 `14.6` vs `14.3`），说明体素*重建目标*本身也贡献了很大一部分收益。
+- **为什么不给每个词元分配“等量惊喜度”？** 作者试过按惊喜度均匀撒种子（附录 A.1），结果失败：一旦锁死总预算，光地板就吃掉 `129` 个词元（墙地合计占 `41%`，ATOM 为 `33%`）。图合并只有碰到内容变化才停，词元数才能真正由场景决定。
+
+## 洞见
+
+固定三维切分器把空旷平面和复杂家具一视同仁。
+只要在编码之前，用一个轻量自监督模型的**空间惊喜度梯度**决定词元边界，再保持预训练掩码与词元完全独立，就能让平淡表面塌成少数大块，把算力留给真正的物体边缘。
+它不是 ScanNet20 上的刷新纪录之作，但它用 **`4 张 L40S`、`3.3 天`预训练**，就把词元和编码器算力砍掉五倍多，还保住了足够硬的下游精度。
+
+## 博导审稿
+
+- **站得住的地方**：同词元数的语义连贯度体检（表 3）、原始颜色差对照实验（表 8）、避开 ScanNet 标注偏差的 S3DIS 验证（ScanNet 曾用 Felzenszwalb 做预分割标注，而在 S3DIS 上 ATOM 为 `72.5`、Felzenszwalb 为 `73.0` mIoU），以及与 Volt 的同配置 VLM 微调（表 6），证据链相当扎实。
+- **贴墙扁平物体是明显短板**：画框、薄门板、平贴桌面的盘子，和背景表面的法向几乎平行。图 16 直接展示了失败案例——画框有时会被吞进整面白墙；图 8 也显示，贴墙/贴地物体是体素切分依然领先 ATOM 的主要类别。
+- **分词阶段的推理开销没有算进主表**：表 1 的 GFLOPs 和显存统计的是 Transformer 编码器，没有计入预处理时多轮遮挡跑惊喜度模型的成本。作者在第 5 节坦承这一点，把更快的一次性分词留待后续。
+- **大而不规则的词元更难细粒度解码**：一个词元囊括整张桌面几百个点，做逐点分割必须外挂碎片解码器（附录 A.3），在 ScanNet20 绝对精度上仍落后 Volt-B `3.1` 分，也不及更大规模数据的 Utonia（`81.1`）。
+- **阅读边界说明**：本文基于 arXiv HTML 全文、附录 A–C 及 HTML `alttext` 数学表达式核验撰写；图 1、图 2 已直接查看原图。`22.1 MB` 配套 PDF 已下载并记录哈希，公式依据 HTML `alttext` 而非 PDF 排版核验。
+
+## 启发
+
+1. **扩容三维模型之前，先体检词元都花在了哪儿**：统计墙体、地板或天空吃掉了多少词元。如果六成算力都在反复看平面，把固定网格换成内容自适应的前置分词器，往往比直接堆卡更划算。
+2. **做无监督边界切分时，别直接拿预测误差当刀口**：无论三维点云、视频还是音频，改用相邻位置的**预测变化**，更能避开纹理和传感器噪声的误切。
+3. **不规则词元做掩码预训练，先把掩码和词元解耦**：先在原始空间里随机遮挡并打乱网格对齐，再解码到固定子网格上，不用加复杂对比损失就能有效堵住位置泄露。
+:::
+
+{/* Reading source: https://arxiv.org/html/2612.29421 (sha256: 14fe2bdc5b60cea3856e88e0161e11f82f1d8155235f7025055ca8fefd2f807f); https://arxiv.org/abs/2612.29421 (sha256: 4e653538f5d6f83b882a6a66fd26c9b5c3750a678bde033981f27e7686c4a3a6); companion PDF https://arxiv.org/pdf/2612.29421 (sha256: 953e3a93151477381a29fa50251b30d698f2fb53dd305c5b9ba00619297b84df); figures inspected: teaser_v2.png, model_architecture.png */}
