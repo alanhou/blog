@@ -1,0 +1,288 @@
+---
+title:
+  en: "Cannot Forget, Cannot Stop: How bf16 Rounding Stalls Hybrid Reasoning Models"
+  zh: "状态忘不掉，推理停不下来"
+description:
+  en: "Testing ten hybrid reasoning models on 153 competition math problems, this study shows bf16 round-to-nearest stalls recurrent-state updates below 0.5 ULP—driven by lost decay on Gated DeltaNet and lost writes on Nemotron Mamba-2—making models reason fluently past the 32K budget and lose up to 20 points (9.2 under vLLM defaults), while stochastic rounding restores fp32 accuracy at bf16 throughput."
+  zh: "研究者在 153 道数学竞赛题上测试了 10 个混合推理模型，发现 vLLM 等引擎用 bf16 就近舍入保存循环状态时，小于 0.5 ULP 的更新会被抹平：Gated DeltaNet 丢的是慢头衰减，Nemotron Mamba-2 丢的是小写入。模型因此一路流畅地推理到 32K 上限，准确率最多掉 20 个百分点（默认配置下最多掉 9.2）。随机舍入能在保持 bf16 吞吐和显存的同时恢复 fp32 精度。"
+date: 2026-12-22T00:05:20+08:00
+paperDate: 2026-12-17
+tags: ["arxiv", "ai", "cs.lg", "cs.cl", "reasoning", "quantization", "inference"]
+image: "/arxiv-visuals/arxiv-rounding-stalls-recurrent-state.png"
+---
+
+:::en
+**Paper**: [2612.29580](https://arxiv.org/abs/2612.29580) — Cannot Forget, Cannot Stop: Rounding to Nearest Stalls the Recurrent State of Hybrid Reasoning Models
+**Authors**: Yingzhe Qin, Ming Shao (University of Massachusetts Lowell)
+**Categories**: Machine Learning (`cs.LG`), Computation and Language (`cs.CL`)
+**Reading scope**: Full arXiv HTML read (Sections 1–6 and Appendices A–K, including numerical Tables 1–29; companion PDF downloaded and hashed). The HTML version did not include external figure image files, so Figures 1–6 were read via captions, body descriptions, and their underlying appendix tables rather than inspected visually.
+
+## The Problem
+
+A hybrid reasoning model like **Qwen3.5 9B** solves a competition geometry problem: find the minimum axis ratio of an ellipse passing through the four vertices of a right trapezoid (Table 9, Appendix C).
+Under the same random seed, two runs differ in only one setting—whether the serving engine (`vLLM`) stores the model's recurrent state in 32-bit floating point (`fp32`) or 16-bit brain float (`bf16`).
+
+The `fp32` run derives the answer `11/3` at token 25,386, closes its thinking block with `</think>` at token 25,401, writes out the solution, and stops cleanly with `\boxed{11/3}` at token 26,466.
+The `bf16` run actually reaches `11/3` about 500 tokens *earlier* (token 24,899).
+Then it does not stop.
+It double-checks the arithmetic, verifies `11/3` a second time, starts analyzing an alternative vertex placement, computes a dot product at token 32,742, and is cut off mid-sentence at the 32,768-token budget (`* So it`).
+Because it never closes thinking or emits a boxed answer, it scores zero.
+
+Hybrid language models swap most attention layers for recurrent layers (such as **Gated DeltaNet** or **Mamba-2**) whose state stays a fixed size regardless of context length.
+Because every decode step reads and writes that state, serving engines prefer 16-bit caches, and `vLLM` defaults to `bf16` for several hybrid models.
+Earlier work noticed longer outputs under low-precision states and linked them to rounding bias.
+What remained unpinned was the full causal chain: which exact updates disappear, whether Gated DeltaNet and Mamba-2 fail for the same reason, why heavy server load can hide the damage, and when a 16-bit store genuinely matches `fp32`.
+
+## The Explanation
+
+Yingzhe Qin and Ming Shao evaluate ten hybrid reasoning models from five developers on 153 held-out 2025 math competition problems from MathArena (eight responses each, 32K token budget; 30,720 for OLMo Hybrid Think 7B), running `vLLM 0.30` on a single GPU (1,228 GPU hours total).
+Every engine update is computed in `fp32`; only the format and rounding rule used to write the state back to cache vary.
+
+### 1. The damage is silent, fluent, and worse on long thinking (Table 5, Table 10)
+
+Switching from `fp32` to `bf16` raises the **budget-hit rate** (responses still generating when the token limit runs out) on **all ten models**, and **nine of ten lose accuracy**:
+
+- **Gated DeltaNet models**: Qwen3.5 4B drops from `47.2%` to `29.9%` (`-17.3` points, budget hits `+18.5`); Qwen3.5 9B drops from `58.3%` to `38.5%` (`-19.8`, hits `+21.4`); Qwen3.6 35B-A3B drops from `54.3%` to `34.8%` (`-19.5`, hits `+19.6`); Qwen3.8 27B drops `-2.6` (`+4.2` hits).
+- **Models where `vLLM` defaults to `bf16`**: Qwen3-Next 80B-A3B drops `-2.0` (`+5.5` hits); Falcon-H1R 7B drops `-5.3` (`+3.9` hits); Jamba Reasoning 3B drops **`-9.2`** (`17.1%` to `7.8%`, `+2.9` hits, token ratio `2.40x`); OLMo Hybrid Think 7B adds `+10.7` budget hits while shifting `-11.2` wrong finished answers into cutoffs, leaving accuracy statistically unchanged (`+1.1`, 95% CI `[-1.4, 3.7]`).
+- **Nemotron Mamba-2 models**: Nemotron 3 Nano 30B drops `-11.2` (`+14.7` hits); Nemotron 3.5 Lightning drops `-17.9` (`+19.2` hits).
+
+Critically, this is rarely classic repetition.
+Among nine models with explicit end-of-thinking markers, looping changes by less than 1 point under `bf16`, and accuracy among *finished* responses drops by at most 2.1 points (often rising slightly).
+On Qwen3.5 9B, `20.9` of the `21.4` excess budget-hit points are non-looping.
+Only **Jamba Reasoning 3B** (an earlier Mamba with per-channel decay) breaks the pattern: its accuracy among finished responses halves from `17.1%` to `8.1%`.
+
+The failure tracks reasoning length directly.
+On MATH-500 (Table 23), toggling thinking **on** makes `bf16` add `+12.4` budget hits (`-7.6` accuracy) on Qwen3.5 9B and `+5.6` hits (`-5.5` accuracy) on Qwen3.6 35B-A3B.
+Toggling thinking **off** leaves budget hits unchanged (`-0.2` and `0.0`).
+The same pattern carries over to code: on LiveCodeBench v5/v6 (Table 22), `bf16` cuts Nemotron 3.5 Lightning's pass rate by `12.6` points (`+13.6` budget hits).
+
+### 2. Why round-to-nearest stalls slow forgetting (Section 3, Tables 12–13)
+
+Both Gated DeltaNet and Mamba-2 update each head's state with a scalar decay factor just below 1 plus a write term.
+A slow-forgetting head shrinks its stored number by a tiny fraction on every decode step.
+Think of it like subtracting a fraction of a penny from a dollar balance and rounding back to the nearest whole cent after every transaction: the balance never moves.
+
+In binary floating point with a `p`-bit significand (`bf16` has `p = 8`, `fp16` has `p = 11`, `fp32` has `p = 24`), **Proposition 3.1** proves that rounding the decayed value to nearest returns the **exact same stored value** whenever the relative decay falls below half a unit in the last place (`0.5 ULP`).
+Translated into memory length (`-log2(1 - decay)` bits):
+
+```text
+  Memory in bits (approx. token horizon = 2^bits)
+  ------------------------------------------------------------------
+  0          8..9        11..12                      24
+  |----------|-----------|---------------------------|----->
+             ^ bf16      ^ fp16                      ^ fp32
+             stall band  stall band                  stall band
+             (~2^9 tok)  (~2^11 tok)                 (~2^24 tok)
+```
+
+Roughly a third of heads sit beyond `bf16`'s stall band, and the slowest 10% (remembering thousands of tokens) even sit beyond `fp16`'s band.
+Decay alone predicts each head's measured update loss with Spearman rank correlation `0.962` to `0.977` across all five Qwen models (Table 12).
+
+Incoming writes soften this cliff: when a write nudges a value close to a rounding midpoint, a tiny decay can push it over the edge.
+That dithering restores `74–80%` of `bf16`'s band decay loss on Gated DeltaNet and `92–95%` on Nemotron Mamba-2 (Table 13).
+As a result, rounding-to-nearest decay loss concentrates in entries that writes barely touch—things the head is no longer rewriting.
+
+### 3. Proving the cause without rounding—and a surprise split (Tables 1, 14, 15, 17)
+
+To separate **stalled updates** from ordinary rounding noise, the authors build an unrounded `fp32` state that leaves every entry unchanged whenever `bf16` would have rounded it back to its old value.
+Without preemption, this unrounded skip **reproduces the full `bf16` damage** across all four tested models:
+
+- Qwen3.5 9B: `+40.2` budget hits (`-38.4` acc) vs. `bf16`'s `+37.9` (`-36.0`).
+- Qwen3.6 35B-A3B: `+30.8` hits vs. `bf16`'s `+28.0`.
+- Nemotron 3.5 Lightning: `+23.2` hits vs. `bf16`'s `+21.1`.
+- Nemotron 3 Nano 30B: `+21.3` hits vs. `bf16`'s `+18.2`.
+
+The reverse intervention seals the proof: in a `bf16` state, applying **stochastic rounding** *only* to stalled entries (`15.5%` of entries on Qwen3.5 9B, `28.2%` on Lightning) matches `fp32` (`-2.4` hits / `+2.4` acc on 9B; `+0.2` / `-0.7` on Lightning).
+Stochastically rounding *non-stalled* entries instead leaves `1.05x` and `1.09x` of `bf16`'s excess budget hits untouched (Tables 14–15, 17).
+
+Splitting each stalled update into decay versus write then reveals an unexpected split between architectures:
+
+- **Gated DeltaNet is decay-driven.** Skipping *only* the decay of stalled updates reproduces `99%` of the full skip on both Qwen3.5 9B (`+39.7` hits) and Qwen3.6 35B-A3B (`+30.7`). Skipping *only* writes leaves 9B at `fp32` (`-0.2`). Keeping just the **slowest 10% of heads** (`77` of `768`) in `fp32` eliminates **`88%`** (`[77, 99]%`) of Qwen3.5 9B's excess budget hits (Table 1), compared with `-2%` for a random 10% and `18%` for a larger 174-head band from prior work.
+- **Nemotron Mamba-2 is write-driven.** Skipping *only* writes of stalled updates reproduces `80%` (`+18.5` hits) on Lightning and `122%` (`+26.0`) on Nano 30B with essentially zero looping. Skipping *only* decay destabilizes Lightning into `27.1%` looping (`+55.1` hits, `-57.2` acc) because writes accumulate unchecked. Falcon-H1R 7B, whose slowest heads write less per step than they decay, does not follow this write-driven split.
+
+### 4. Busy servers mask the bug (Tables 18–19)
+
+When a server runs out of cache for active requests, `vLLM` preempts a request and rebuilds its recurrent state from tokens upon resumption.
+Because prefill rounds far less often than token-by-token decoding, each rebuild wipes away accumulated rounding error.
+
+When the authors lower concurrency to prevent preemption, `bf16` damage jumps sharply on cache-pressured models—from `+21.4` to **`+37.9` budget hits** (`-36.0` accuracy points) on Qwen3.5 9B, and `+19.6` to `+28.0` on Qwen3.6 35B-A3B (Table 18).
+Forcing controlled rebuilds at fixed load confirms the mechanism (Table 19): rebuilding Qwen3.5 9B's `bf16` state every `16K` tokens removes **`78%`** of excess budget hits; rebuilding every `4K` tokens removes **`95%`** (and `81%` on Lightning).
+An `fp32` state rebuilt every `4K` tokens stays unchanged (`+0.7` hits, `-1.1` acc).
+
+### 5. Fixing it at `bf16` cost—and a hidden kernel trap (Tables 2, 6, 7, 25, 29)
+
+Two 16-bit-sized stores eliminate the stall:
+
+1. **Stochastic rounding (`bf16 SR` or `fp16 SR`)**: rounds to either neighbor with probability proportional to distance, so tiny updates survive in expectation. It matches `fp32` on **every model tested** in the main setting.
+2. **Factorized deterministic store (`S = cU`, Algorithm 1)**: keeps one `fp32` scale `c` per head to absorb every decay step exactly, alongside an `fp16` remainder `U` for writes. It matches `fp32` on all six Gated DeltaNet models (`-0.2` to `+1.1` accuracy points), while trailing by `-3.8` and `-4.1` points on Nemotron 3 Nano and Lightning unless its writes are stochastically rounded (`+0.2` and `-0.9`).
+
+Both remedies preserve `bf16`'s memory footprint and `98–101%` of its decode throughput, whereas `fp32` drops to `67–94%` under concurrency (Table 2).
+In the main setting on Qwen3.6 35B-A3B, GPU seconds per correct answer fall from `35.2s` (`bf16`) and `23.2s` (`fp32`) to **`21.1s`** (`bf16 SR`), **`21.0s`** (`fp16 SR`), and **`20.3s`** (`Ours`)—delivering `7%` to `17%` more correct answers per GPU hour than `fp32` on seven of eight models (Table 29).
+
+One implementation trap matters in production (Table 25, Appendix I): NVIDIA's `FlashInfer` software stochastic-rounding kernel (`0.6.18`, pinned by `vLLM` through `0.34.0`) flushes `fp16` subnormals below `2^-14` to zero.
+On Nemotron 3.5 Lightning, that turns NVIDIA's recommended recipe (`59.4%`, `-6.4` vs. `fp32`) into plain round-to-nearest `fp16` (`58.9%`).
+Upgrading to `FlashInfer 0.7.4`, which keeps subnormals, restores full `fp32` accuracy (`66.7%`, `+0.9`).
+
+## Core Concepts
+
+- **Stall band (`0.5 ULP` threshold)**: When a single decode step multiplies a stored value by a decay just below 1, round-to-nearest erases the change whenever it is smaller than half the gap to the next representable number. In `bf16`, any head with a memory horizon beyond roughly `2^9` tokens enters this stall band; switching to `fp16` only shifts the wall to `2^11`–`2^12` tokens.
+- **Write dithering**: Serving engines compute decay and write together before rounding. A moderate write moves the value near a rounding boundary so even a tiny decay crosses it—which is why errors pile up in quiet entries the head no longer rewrites, rather than uniformly everywhere.
+- **Factorized state (`S = cU`)**: Splitting a head's state into one `fp32` scalar scale `c` plus a 16-bit remainder `U` separates decay precision from write precision. That design choice both fixes Gated DeltaNet deterministically and doubles as a surgical diagnostic revealing why Nemotron Mamba-2 still needs unbiased write rounding.
+
+## The Insight
+
+A recurrent state behaves less like an attention KV cache and more like an **optimizer state**: every decode step writes back onto the previous rounded number, so the **rounding rule matters more than the bit width**.
+Storing values takes little precision, yet letting long-memory heads *forget* slowly demands tiny, repeated adjustments that round-to-nearest systematically erases.
+Unbiased stochastic rounding fixes the trajectory at the same 16-bit cost—and actually makes inference cheaper per correct answer than both `bf16` and `fp32`.
+
+## A Critical Reading
+
+- **Strong causal discipline**: Unrounded skip interventions, stalls-only stochastic rounding with matched controls, fixed-load forced preemption rebuilds, and cross-architecture decay-versus-write splits build a tight chain rarely seen in quantization studies.
+- **Decoding and task scope**: All experiments decode one token per step. Speculative decoding (which verifies multiple tokens and rounds once per step) is explicitly outside scope. Most causal ablations concentrate on 153 competition math problems, though LiveCodeBench and MATH-500 corroborate the main effect.
+- **One narrow edge case and benchmark nuance**: At a 64K budget on Qwen3.6 35B-A3B, the authors' deterministic store trails `fp32` by `-1.7` points (missing the 3-point non-inferiority margin on the longest completions), and on Qwen3.8 27B without preemption `bf16 SR` misses the 3-point margin by `0.55` points. Also, Kimi Linear 48B-A3B shows no measurable `bf16` loss—likely bounded in part because `53%` of its `fp32` responses already hit the budget in loops.
+- **Source check note**: Figures 1–6 were not embedded as image files in the arXiv HTML, so visual inspection was not possible; all reported figures rely on HTML captions and appendix tables.
+
+## What You Can Use
+
+- **Do not trust `bf16` recurrent-state defaults for long reasoning**: As of `vLLM 0.34.0`, Qwen3-Next 80B-A3B, Falcon-H1R 7B, and Jamba Reasoning 3B still default to `bf16` states. If you serve them for long-horizon reasoning or coding, switch to `bf16`/`fp16` **stochastic rounding** (or `fp32` if SR is unavailable).
+- **Check your `FlashInfer` version before enabling `fp16` SR**: Releases up to `0.7.3` flush `fp16` subnormals to zero and silently erase the benefit of stochastic rounding; verify you are on `0.7.4+` or a subnormal-preserving kernel.
+- **Test hybrid models without preemption**: A saturated evaluation server hides state-rounding bugs by rebuilding states on preemption. Run your regression suite at low concurrency with long outputs, and track **budget-hit rate** alongside accuracy.
+- **Measure cost per *correct* answer, not per token**: Plain `bf16` looks cheapest per token yet burns `50–60%` more GPU seconds per solved problem because its models keep thinking past the answer.
+:::
+
+:::zh
+**论文**: [2612.29580](https://arxiv.org/abs/2612.29580) — Cannot Forget, Cannot Stop: Rounding to Nearest Stalls the Recurrent State of Hybrid Reasoning Models
+**作者**: Yingzhe Qin, Ming Shao (University of Massachusetts Lowell)
+**分类**: 机器学习（`cs.LG`）、计算与语言（`cs.CL`）
+**阅读范围**: 已完整阅读 arXiv HTML 全文（第 1–6 节及附录 A–K，含表 1–29 全部数值；伴随 PDF 已下载并校验哈希）。HTML 版本未内嵌正文图 1–6 的外部图片文件，因此本文未目视检查这些原图，相关判断均来自图注、正文描述与附录底层数据表。
+
+## 问题
+
+让 **Qwen3.5 9B** 解一道数学竞赛几何题：求经过直角梯形四个顶点的椭圆的最小轴比（附录 C，表 9）。
+同样的随机种子下，两次运行只改了一个配置——推理引擎（`vLLM`）把循环状态存在 `fp32`（32 位浮点）里，还是 `bf16`（16 位脑浮点）里。
+
+`fp32` 在第 25,386 个 token 得出答案 `11/3`，第 25,401 个 token 写出 `</think>` 结束思考，并在第 26,466 个 token 规范地输出 `\boxed{11/3}` 收工。
+`bf16` 其实*早了大约 500 个 token*（第 24,899 个 token）就算出了 `11/3`。
+但它没有停。
+它开始重算一遍算术，再确认一次 `11/3`，接着讨论另一个顶点位置，到第 32,742 个 token 还在算点积，最后在 32,768 的长度上限处半句截断（`* So it`）。
+因为既没闭合思考也没给出最终方框答案，这题直接判错。
+
+混合语言模型用循环层（如 **Gated DeltaNet** 和 **Mamba-2**）替代了大部分注意力层，好处是状态体积不随上下文变长而膨胀。
+因为每解码一个 token 都要读写一次状态，推理引擎倾向用 16 位格式缓存它，`vLLM` 对好几款混合模型甚至默认开了 `bf16`。
+此前已有工作注意到低精度状态会让输出变长，但一直没把因果链钉死：究竟是哪些更新消失了？两类架构坏在同一个地方吗？为什么服务器忙起来反而测不出来？16 位存储到底怎么改才能追平 `fp32`？
+
+## 翻译
+
+Yingzhe Qin 和 Ming Shao 在 153 道 2025 年 MathArena 数学竞赛题上测了 5 家机构的 10 个混合推理模型（每题生成 8 条、上限 32K token；OLMo Hybrid Think 7B 因上下文限制用 30,720），全部跑在单卡 `vLLM 0.30` 上（累计 1,228 GPU 小时）。
+每次状态更新都在 `fp32` 中算完，各实验组唯一区别是**写回缓存时用什么精度和舍入规则**。
+
+### 1. 损伤是安静的：不乱复读，就是停不下来（表 5、表 10）
+
+把状态从 `fp32` 换成 `bf16` 后，**10 个模型的截断率（撞上 token 上限时仍在生成的比例）全部上升**，**9 个模型准确率下降**：
+
+- **Gated DeltaNet 系列**：Qwen3.5 4B 从 `47.2%` 掉到 `29.9%`（`-17.3` 分，截断率 `+18.5`）；Qwen3.5 9B 从 `58.3%` 掉到 `38.5%`（`-19.8`，截断 `+21.4`）；Qwen3.6 35B-A3B 从 `54.3%` 掉到 `34.8%`（`-19.5`，截断 `+19.6`）；Qwen3.8 27B 掉 `2.6` 分（截断 `+4.2`）。
+- **`vLLM` 默认使用 `bf16` 的模型**：Qwen3-Next 80B-A3B 掉 `2.0` 分（截断 `+5.5`）；Falcon-H1R 7B 掉 `5.3` 分（截断 `+3.9`）；Jamba Reasoning 3B 掉 **`9.2` 分**（`17.1%` 跌到 `7.8%`，输出长度翻到 `2.40` 倍）；OLMo Hybrid Think 7B 截断率涨了 `10.7` 分，但主要是把原本答错的样本变成了截断，总准确率变化在噪声内（`+1.1`，95% 区间 `[-1.4, 3.7]`）。
+- **Nemotron Mamba-2 系列**：Nemotron 3 Nano 30B 掉 `11.2` 分（截断 `+14.7`）；Nemotron 3.5 Lightning 掉 `17.9` 分（截断 `+19.2`）。
+
+这种故障最容易被忽视的地方在于：模型很少陷入死循环复读。
+在 9 个带思考结束符的模型里，`bf16` 下的复读率变化不到 1 个百分点，**顺利写完的回答**准确率最多只掉 2.1 分（甚至常常略升）。
+Qwen3.5 9B 多出来的 `21.4` 个百分点截断里，有 `20.9` 个都不是复读。
+唯一例外是早期采用逐通道衰减的 **Jamba Reasoning 3B**：它写完的回答准确率直接腰斩（`17.1%` 跌到 `8.1%`）。
+
+退化幅度直接跟着推理长度走。
+在 MATH-500 上（表 23），打开思考模式时，`bf16` 让 Qwen3.5 9B 截断率涨 `12.4` 分（准确率 `-7.6`），Qwen3.6 35B-A3B 涨 `5.6` 分（`-5.5`）；关掉思考模式，截断率几乎纹丝不动（`-0.2` 和 `0.0`）。
+换成写代码也一样：在 LiveCodeBench v5/v6 上（表 22），`bf16` 让 Nemotron 3.5 Lightning 通过率掉了 `12.6` 分（截断 `+13.6`）。
+
+### 2. 为什么“就近舍入”会卡死慢衰减（第 3 节、表 12–13）
+
+Gated DeltaNet 和 Mamba-2 每步更新状态时，都会先给旧状态乘一个略小于 1 的衰减因子，再加上新写入的内容。
+遗忘很慢的注意力头，每一步只把旧数值缩小极小一截。
+好比账户里存着一块钱，每步按规定扣掉万分之一分，但每次记账都要求四舍五入到整分——扣了一万次，余额还是纹丝不动。
+
+对于尾数有 `p` 位的二进制浮点格式（`bf16` 为 `8` 位，`fp16` 为 `11` 位，`fp32` 为 `24` 位），**命题 3.1** 证明：只要单步衰减量小于最低有效位的半个间距（`0.5 ULP`），就近舍入就会把结果原封不动弹回旧值。
+换算成“记忆比特数”（近似记忆长度约 `2^bits` 个 token）：
+
+```text
+  Memory in bits (approx. token horizon = 2^bits)
+  ------------------------------------------------------------------
+  0          8..9        11..12                      24
+  |----------|-----------|---------------------------|----->
+             ^ bf16      ^ fp16                      ^ fp32
+             stall band  stall band                  stall band
+             (~2^9 tok)  (~2^11 tok)                 (~2^24 tok)
+```
+
+各模型里大约三分之一的头落在 `bf16` 的卡死带之外，最慢的 10%（记忆跨越数千个 token）甚至连 `fp16` 也拦不住。
+仅凭衰减率本身，命题 3.1 就能以 `0.962` 到 `0.977` 的斯皮尔曼秩相关性预测 5 个 Qwen 模型上每个头的实际更新丢失量（表 12）。
+
+新写入的内容会帮衰减“蹭”过一部分舍入边界：如果写入刚好把数值推到两个刻度中点附近，哪怕极小的衰减也能把它踢到下一个刻度。
+这种天然抖动在 Gated DeltaNet 上救回了 `74–80%` 的衰减损失，在 Nemotron Mamba-2 上救回了 `92–95%`（表 13）。
+因此，真正被抹平的损失高度集中在**写入很少触及的旧状态**里。
+
+### 3. 不用舍入也能复现损伤，且两类架构“病根”不同（表 1、表 14、15、17）
+
+为了区分“更新被卡死”和普通舍入噪声，作者构造了一个**完全不舍入**的 `fp32` 状态：每步只在 `bf16` 本来会把值弹回原点的地方，直接跳过该次更新。
+在无抢占条件下，这把“手术刀”在 4 个测试模型上**原样复现了 `bf16` 的全部损伤**：
+
+- Qwen3.5 9B：截断率 `+40.2` 分（准确率 `-38.4`），`bf16` 是 `+37.9`（`-36.0`）。
+- Qwen3.6 35B-A3B：截断率 `+30.8` 分，`bf16` 是 `+28.0`。
+- Nemotron 3.5 Lightning：截断率 `+23.2` 分，`bf16` 是 `+21.1`。
+- Nemotron 3 Nano 30B：截断率 `+21.3` 分，`bf16` 是 `+18.2`。
+
+反过来做验证也成立：在 `bf16` 状态里，*只对*原本会被卡死的条目（9B 上占 `15.5%`，Lightning 上占 `28.2%`）做**随机舍入**，结果直接追平 `fp32`（9B 截断 `-2.4`、准确率 `+2.4`；Lightning 截断 `+0.2`、准确率 `-0.7`）。
+而把随机舍入用在*没被卡死*的其他条目上，几乎没用，仍保留 `1.05` 倍和 `1.09` 倍的额外截断（表 14–15、17）。
+
+接着把每次卡死的更新拆成“衰减”和“写入”两半分别跳过，两大家族露出了完全不同的病根：
+
+- **Gated DeltaNet 坏在丢衰减。** 只跳过衰减，就复现了 9B（`+39.7`）和 35B（`+30.7`）上整次跳过的 `99%`；只跳过写入，9B 几乎留在 `fp32` 原地（`-0.2`）。把**最慢的 10% 的头**（768 个里仅 77 个）留在 `fp32`，就能消掉 Qwen3.5 9B 上 **`88%`**（区间 `[77, 99]%`）的额外截断（表 1），而随机选 10% 只消了 `-2%`，按前人方法保 174 个头也只消了 `18%`。
+- **Nemotron Mamba-2 坏在丢写入。** 只跳过写入就能在 Lightning 上复现 `80%`（`+18.5`）、在 Nano 30B 上复现 `122%`（`+26.0`）的额外截断，且几乎不复读；反过来若只跳过衰减，写入失去制衡，Lightning 直接崩溃到 `27.1%` 复读率（`+55.1` 截断、`-57.2` 准确率）。另测的 Falcon-H1R 7B 因为最慢的头写入量小于衰减量，不落在这个“写入主导”划分里。
+
+### 4. 繁忙的服务器反而会掩盖这个 Bug（表 18–19）
+
+当显存装不下所有并发请求时，`vLLM` 会抢占部分请求，等恢复时从 token 序列重新 prefill 重建循环状态。
+由于 prefill 阶段的舍入次数远少于逐 token 解码，每次重建都顺手清零了积累的舍入误差。
+
+把并发降到不触发抢占后，原本缓存最拥挤的几个模型，`bf16` 的伤害立刻暴涨：Qwen3.5 9B 的额外截断从 `+21.4` 飙到 **`+37.9` 分**（准确率狂掉 `36.0` 分），Qwen3.6 35B-A3B 从 `+19.6` 飙到 `+28.0`（表 18）。
+在固定并发下强制按间隔重建状态直接证实了这一点（表 19）：Qwen3.5 9B 每 `16K` token 重建一次，`bf16` 的额外截断立刻少了 **`78%`**；每 `4K` 重建一次少了 **`95%`**（Lightning 上少了 `81%`）。
+而同样每 `4K` 重建一次 `fp32` 状态，结果几乎没变（`+0.7` 截断、`-1.1` 准确率）。
+
+### 5. 花 `bf16` 的钱修好它，以及一个生产级暗坑（表 2、6、7、25、29）
+
+两种不增加状态位宽的方案都能把精度救回来：
+
+1. **随机舍入（`bf16 SR` 或 `fp16 SR`）**：按距离比例随机倒向相邻两个刻度，让极小更新在期望上不再归零。主实验里测试的**所有模型**上，它都追平了 `fp32`。
+2. **分解式确定性存储（`S = cU`，算法 1）**：每个头配一个 `fp32` 缩放因子 `c` 精确吃下所有衰减，余数 `U` 放在 `fp16` 里处理写入。它在全部 6 个 Gated DeltaNet 模型上追平 `fp32`（准确率差值 `-0.2` 到 `+1.1`），但在两个 Nemotron Mamba-2 模型上仍差 `3.8` 和 `4.1` 分——给它的写入加上随机舍入后，两款也追平 `fp32`（`+0.2` 和 `-0.9`）。
+
+两种修复都维持了 `bf16` 的显存占用和 `98–101%` 的解码吞吐，而直接开 `fp32` 在高并发下吞吐会掉到 `67–94%`（表 2）。
+在 Qwen3.6 35B-A3B 主实验里，每生成一个**正确答案**的 GPU 秒数从 `35.2s`（`bf16`）和 `23.2s`（`fp32`），降到了 **`21.1s`**（`bf16 SR`）、**`21.0s`**（`fp16 SR`）和 **`20.3s`**（本文方案）；8 个测了修复方案的模型里有 7 个每卡小时多答对 `7–17%` 的题（表 29）。
+
+生产部署还有个隐藏陷阱（表 25、附录 I）：`vLLM` 直到 `0.34.0` 仍锁定的 `FlashInfer 0.6.18` 软件随机舍入核，会把 `fp16` 里小于 `2^-14` 的次正规数（subnormal）直接刷成零。
+这导致 NVIDIA 官方推荐的配方在 Nemotron 3.5 Lightning 上只拿到 `59.4%`（比 `fp32` 低 `6.4` 分），跟普通就近舍入 `fp16`（`58.9%`）几乎一样。
+升级到保留次正规数的 `FlashInfer 0.7.4` 后，准确率立刻回到 `66.7%`（`+0.9`）。
+
+## 核心概念
+
+- **卡死带（`0.5 ULP` 阈值）**：当单步衰减带来的变化量小于当前浮点刻度的半个间距时，就近舍入直接把它抹平。在 `bf16` 里，记忆长度超过大约 `2^9` 个 token 的头都会撞上这堵墙；换成 `fp16` 也只是把墙推到 `2^11`–`2^12`。
+- **写入抖动（write dithering）**：引擎先把衰减和写入算在一起再舍入，中等大小的写入会把数值推到中点附近，顺带帮微小的衰减“跨栏”。所以真正掉链子的，往往是写入很少去碰的静默状态。
+- **分解存储（`S = cU`）**：把状态拆成一个 `fp32` 标量缩放因子 `c` 和一个 16 位余数 `U`，等于把“衰减精度”和“写入精度”彻底解耦。它既能确定性地修好 Gated DeltaNet，又正好作为对照探针，照出 Nemotron Mamba-2 卡在写入精度上。
+
+## 洞见
+
+循环状态不像注意力 KV 缓存，倒更像**优化器状态**：每一步都基于上一次舍入后的旧值继续改，所以**舍入规则比位宽更要命**。
+把一个数原样存住不需要什么精度，但想让长记忆头*慢慢忘掉*，就必须能稳定表达极其微小的改变量。
+无偏随机舍入在同样的 16 位开销下修好了整条轨迹，让每道答对的题反而比 `bf16` 和 `fp32` 都更省算力。
+
+## 博导审稿
+
+- **因果链做得很扎实**：不舍入跳过更新、只对卡死条目做随机舍入及等量对照、固定并发强制重建、以及跨架构拆解衰减与写入，这套对照组合在低精度量化论文里非常少见。
+- **范围与适用边界**：全文都是逐 token 解码，多 token 投机解码（验证步才舍入一次）明确不在测量范围内。因果消融主力集中在 153 道数学竞赛题上，不过 LiveCodeBench 和 MATH-500 支持了主结论。
+- **边缘结果与未知项**：64K 预算下，本文的分解存储在 Qwen3.6 35B-A3B 上比 `fp32` 低 `1.7` 分（在最长的那批回答上略超 3 分非劣效边界）；无抢占的 Qwen3.8 27B 上 `bf16 SR` 也超出边界 `0.55` 分。另外 Kimi Linear 48B-A3B 没测出 `bf16` 退化，但它在 `fp32` 下已有 `53%` 的回答因复读撞上限，可能遮住了部分效应。
+- **核验说明**：arXiv HTML 版未附带原图 1–6 的外部图片文件，本文未进行视觉检查，数据均核对自全文与附录表格。
+
+## 启发
+
+- **长推理服务别再默认用 `bf16` 存循环状态**：直到 `vLLM 0.34.0`，Qwen3-Next 80B-A3B、Falcon-H1R 7B 和 Jamba Reasoning 3B 的默认循环状态仍是 `bf16`。跑长推理或代码生成时，优先切到 `bf16`/`fp16` **随机舍入**（没有 SR 就先切 `fp32`）。
+- **开 `fp16` 随机舍入前先查 `FlashInfer` 版本**：`0.7.3` 及更早版本把次正规数清零，会让随机舍入白开。确认升级到 `0.7.4+` 或保留次正规数的实现。
+- **测混合模型时关掉抢占**：高并发评测会因为显存抢占频繁重建状态，悄无声息地掩盖掉精度 bug。回归测试要在低并发、长输出下跑，并且把**截断率**和准确率并列盯住。
+- **算账要按“每道答对的题”算**：朴素 `bf16` 单 token 最便宜，但因为模型算完还不停手，每答对一题反而比 `fp32` 多烧一半以上的卡时。
+:::
