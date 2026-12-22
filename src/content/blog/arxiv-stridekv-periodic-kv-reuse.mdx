@@ -1,0 +1,301 @@
+---
+title:
+  en: "StrideKV: Why Fixed Periodic KV Reuse Beats Adaptive Correction in Batched Decoding"
+  zh: "长文批处理，定拍复用胜自适应"
+description:
+  en: "In CPU-offloaded long-context decoding, KV retrieval takes up to 77.1% of the 60K critical path, and request-level adaptive corrections trigger batch-wide stalls on 83.50–88.97% of layer–steps at B=32 while collapsing speculative recall overlap from 71.50% to 3.60%. StrideKV refreshes the GPU-resident working set once every s steps on a shared batch clock, preserving 128K RULER accuracy within 0.60 points on average and LongBench v2 within 0.34 points while lifting throughput 34.4–66.0% over ShadowKV."
+  zh: "在 CPU 卸载的长上下文解码中，KV 检索最高占到 60K 关键路径的 77.1%。按请求触发的自适应修正会在 32 并发不同请求下让整批在 83.50% 至 88.97% 的层步上停等，并把投机召回的重叠率从 71.50% 打到 3.60%。StrideKV 改用全批共享的固定节拍每隔 s 步刷新一次 GPU 工作集，在 128K RULER 上平均只差 0.60 分、LongBench v2 只差 0.34 分，同时相对 ShadowKV 提速 34.4% 至 66.0%。"
+date: 2026-12-22T18:05:00+08:00
+paperDate: 2026-12-21
+tags: ["arxiv", "ai", "cs.cl", "cs.lg", "long-context", "kv-cache", "llm-inference", "batching"]
+image: "/arxiv-visuals/arxiv-stridekv-periodic-kv-reuse.png"
+---
+
+:::en
+**Paper**: [2612.35527](https://arxiv.org/abs/2612.35527) — StrideKV: Accelerating Batched Long-Context Decoding via Periodic Reuse of Retrieved KV Cache
+**Authors**: Bin Xiao, Yuanhao Guo, Li Yuan, Yonghong Tian, Weihao Yu (Peking University)
+**Categories**: Computation and Language (`cs.CL`), Machine Learning (`cs.LG`), Artificial Intelligence (`cs.AI`)
+**Reading scope**: Full arXiv HTML read (Sections 1–6, Tables 1–12, Appendices A–D, with inline LaTeX math extracted from HTML attributes; companion PDF downloaded and hashed, 576 KB). The HTML package omitted external figure URLs, so Figures 1–8 were read through their captions, text references, and matching table values rather than inspected visually.
+
+## The Problem
+
+Picture serving **32 different long-document questions at the same time** on a single 80 GB A100 GPU, each reading a **60K-token context** (61,440 tokens).
+Keeping every request's full key–value (KV) cache in GPU memory quickly runs out of room.
+So a practical serving system like **ShadowKV** keeps the full history in CPU memory and holds only a small **working set**—say 2,048 retrieved historical tokens per request—on the GPU.
+
+That saves memory, but it creates a hidden traffic jam.
+Before the model can finish generating the next token, it has to **retrieve** which historical tokens matter (**selection**) and move any missing values from CPU to GPU (**loading**).
+When Bin Xiao and colleagues profile ShadowKV at 60K context across batch sizes 8, 16, and 32 (Section 3.1, Figure 2a), historical KV selection, loading, and cache maintenance consume **68.3%, 76.1%, and 77.1% of the decoding critical path**, leaving only 22.9%–31.7% for attention, the feed-forward network (FFN), and all other work.
+Even at a shorter 15K context, retrieval already eats 61.5%–75.0% of decode time while attention itself takes just 5.9%–9.8%.
+
+A natural fix is **adaptive reuse**: reuse or speculatively prepare the working set, and only run an immediate **correction** retrieval when a request's query changes noticeably (below a similarity threshold of 0.8).
+On a single request (`B=1`), that works nicely.
+In a synchronous batch of **32 distinct requests**, however, every request marches in lockstep—if even one request asks for a correction at a given layer and step, the whole batch has to wait.
+And adaptive benchmarks often replicate a single request to form a batch, hiding the exact collision that happens in real serving.
+
+Xiao et al. measure what happens when requests are genuinely distinct, notice how slowly the retrieved token sets actually change from one step to the next, and replace per-request adaptive triggers with **StrideKV**: a fixed, batch-shared retrieval clock.
+
+## The Explanation
+
+Think of the 32 concurrent requests as **32 readers riding the same tour bus**, each holding a small desk folder (the 2,048-token GPU working set) pulled from a big filing cabinet in the trunk (the full KV cache in CPU memory).
+Adaptive reuse lets any reader yank the emergency cord whenever their current sentence shifts enough to want a fresh folder.
+StrideKV disconnects the emergency cord and uses a **shared bus bell**: every `s` tokens, all 32 readers swap folders together; on the steps in between, nobody stops the bus.
+
+### 1. Why adaptive reuse breaks in real batches (Sections 3.2–3.3, Table 1, Table 8)
+
+If each request independently needs a correction at a given layer and step with probability `p`, the chance that *at least one* request in a batch of size `B` needs a correction is `1 - (1 - p)^B` (Equation 1).
+With replicated copies of one prompt, all 32 slots raise their hands together, so the batch-level correction rate stays flat at **13.98%** (Appendix A.3, Table 8).
+With 32 *distinct* QA2 requests at 15K context in **ShadowKV-Adaptive** (same ShadowKV backend with a similarity threshold of 0.8), the per-request rate is still 13.98% (only **3.19%** of individual KV-head positions), yet the batch-level correction rate explodes from **13.98% at `B=1`** to **83.50% at `B=32`**.
+
+The throughput curve tracks that collision directly (Table 10, Appendix A.5):
+
+- At **`B=1`**, ShadowKV-Adaptive beats ShadowKV by **+17.31%** (`56.44` vs. `48.11` tokens/s).
+- At **`B=2`**, distinct-request gain drops to **+13.02%**; at **`B=4`** and **`B=8`**, to **+8.54%** and **+8.52%**.
+- By **`B=16`** and **`B=32`**, distinct-request throughput turns **negative**: **-2.83%** and **-3.14%** (`367.97` vs. `379.91` tokens/s at `B=32`).
+
+To verify this is not just a quirk of their port, the authors profile the full **FreeKV** system on an 80 GB A100 at 60K context with Llama-3-8B-1M, distinct requests, and a 2,048-token retrieval budget (Table 1, median of three 50-step CUDA-traced runs):
+
+- Even though only ~3–4% of eligible KV-head positions trigger a correction, batch-level correction climbs from **15.87% at `B=1`** to **88.97% at `B=32`**.
+- **Speculative recall overlap collapses** from **71.50% at `B=1`** down to **40.29% at `B=8`**, **13.35% at `B=16`**, and just **3.60% at `B=32`**—exposing **96.40%** of recall outside model computation.
+- Correction-time KV reselection balloons from **1.62 ms/step** (`B=1`) to **107.71 ms/step** (`B=32`), pushing total step latency from `22.11` to `419.28` ms/step.
+
+### 2. Why a recently fetched folder stays good enough (Section 3.4, Tables 2–3, Table 9)
+
+While adaptive triggers fight each other across requests, individual requests are actually repeating much of the same reading.
+Across 32 requests, 32 layers, 8 KV heads, and 50 anchor steps (Table 2), **79.11%** of the token positions selected at step `t` are still selected at step `t+1`.
+Even four steps later (`lag = 4`), **71.27%** of the working set remains unchanged.
+
+High overlap alone does not guarantee identical outputs, so the authors run two checks against per-step retrieval:
+
+- **Shared-prefix fidelity (Table 3, 1,856 prediction positions on 32 QA2 requests):** Retrieving only every other step (`s=2`) produces the exact same top-1 token at **99.41%** of decoding steps (mean KL `0.00147` nats, total variation `0.00831`). Every third step (`s=3`) stays at **99.25%** top-1 agreement (KL `0.00292`, TV `0.01137`).
+- **Free-running greedy generation (Appendix A.4, Table 9):** Letting each policy condition on its own generated tokens over up to 58 steps causes 11 of 32 requests to diverge in token sequence (first divergence between step 7 and step 52, median step 33). Yet **21/32** sequences match token-for-token, and QA2 task accuracy is **22/32** for StrideKV (`s=2`) versus **21/32** for ShadowKV (identical scores on 31/32 requests).
+
+### 3. StrideKV's shared clock (Section 4)
+
+The mechanism itself is deliberately simple.
+StrideKV splits attention's view into two sets: the **retrieved working set** (historical entries fetched from CPU onto GPU) and the **recent set** (new tokens appended during the current generation).
+At every step, the model still computes the current query, appends the new token's KV entry to the recent set, runs attention over both sets, and runs the FFN.
+
+What changes is *when* the historical working set refreshes:
+
+```text
+Step:      0      1      2      3      4      5      (s = 2)
+-------------------------------------------------------------
+ShadowKV: [R]    [R]    [R]    [R]    [R]    [R]     retrieve every step
+StrideKV: [R]    [=]    [R]    [=]    [R]    [=]     shared batch clock
+           ^      ^      ^
+           |      +-- all B requests reuse GPU-resident set (no select/load)
+           +--------- all B requests select & load using current query
+```
+
+Because **every request in the batch shares the same stride `s`**, a reuse step has zero requests issuing a surprise CPU retrieval.
+There are no unaligned correction stalls and no speculative-overlap contention.
+In a simple serial-cost model (Equation 4), if retrieval takes fraction `alpha` of baseline decoding time, refreshing once every `s` steps gives an ideal asymptotic speedup of `1 / (1 - alpha + alpha / s)`—directly tying the 68%–77% retrieval share from Section 3.1 to the measured throughput headroom.
+
+### 4. Accuracy, throughput, and controlled comparisons (Sections 5.1–5.4)
+
+**128K RULER and LongBench v2 accuracy (Tables 4–5):**
+With default stride `s=2` and actual CPU offloading (2,048-token retrieval budget, greedy decoding, 96 examples/task):
+
+- On **128K RULER**, StrideKV (`s=2`) changes average score relative to ShadowKV by **+0.29** (Llama-3-8B-1M: `86.05%` vs. `85.76%`), **-0.80** (GLM-4-9B-1M: `85.38%` vs. `86.18%`), **-1.44** (Llama-3.1-8B: `80.50%` vs. `81.94%`), and **-0.43** (Qwen2-7B-Instruct with YaRN 4x extension: `62.59%` vs. `63.02%`). That is a four-model mean drop of just **0.60 percentage points**.
+- On the three native 128K+ models, StrideKV (`s=2`) also beats FreeKV by **+7.68**, **+6.15**, and **+6.99** percentage points (`86.05%` vs. `78.37%` on Llama-3-8B-1M, where FreeKV drops sharply on MK2 from `97.92%` to `62.50%` and on MV from `93.23%` to `75.26%`).
+- On **LongBench v2** (Llama-3-8B-1M, 297 non-truncated examples, max 128 output tokens, Table 5), StrideKV (`s=2`) scores **27.27% (81/297)**—one example below ShadowKV (`27.61%`, 82/297) and two examples below full attention and FreeKV (`27.95%`, 83/297).
+
+**Multi-length batched throughput (Section 5.2, Figure 4):**
+On a single A100 GPU at the largest batch size fitting in memory for each method, StrideKV (`s=2`) reaches **2.93×–4.05×** full attention throughput across 60K, 122K, and 244K contexts on Llama-3-8B-1M (`627.88`, `326.74`, `162.12` tokens/s) and GLM-4-9B-1M (`848.21`, `361.04`, `178.16` tokens/s).
+At the exact same batch sizes as ShadowKV, StrideKV improves throughput by **34.4%–66.0%**.
+Unlike adaptive reuse, its advantage **grows with batch size** in the 15K sweep: from **+24.22%** at `B=1` to **+49.25%** at `B=32` on distinct requests (Table 10).
+
+**Controlled comparison with prior reuse schedules (Section 5.3, Table 6, Appendix D):**
+Putting LServe, TokenSelect, and RefreshKV onto the *exact same* ShadowKV backend (keeping selector, kernels, and budget identical) isolates the scheduling policy itself on Llama-3-8B-1M (128K RULER at budget 2,048; 60K throughput at `B=48` and budget 1,024):
+
+- **LServe** variant: `84.19%` RULER, `67.88` tokens/s.
+- **TokenSelect** variant: `84.97%` RULER, `23.98` tokens/s.
+- **RefreshKV** variant: `83.91%` RULER, `139.50` tokens/s.
+- **FreeKV** (full CPU-offloaded system): `78.37%` RULER, `102.98` tokens/s (at least one head triggers correction on **93.0%** of eligible layer–steps at `B=48`).
+- **ShadowKV** (`s=1`): `85.76%` RULER, `378.33` tokens/s.
+- **StrideKV** (`s=2`): **`86.05%` RULER**, **`627.88` tokens/s**—both the highest accuracy and **4.5×–26.2×** faster than the four prior reuse approaches (`6.10×` faster than FreeKV).
+
+A revealing detail in Table 6 is that the three prior reuse variants sit within `1.06` percentage points of each other in accuracy (`83.91%–84.97%`), yet their batched throughput differs by **5.82×** (`23.98` vs. `139.50` tokens/s) simply from synchronization stalls and intra-layer head dependencies.
+
+**Stride ablation (Section 5.4, Table 7, Figure 5, Appendix C):**
+Moving from `s=1` to `s=2` gives **1.34×–1.66×** throughput across the six configurations (mean **+54.0%** throughput, **-0.255** points mean accuracy across the two shared models in Figure 8).
+Moving to `s=3` reaches **1.65×–2.09×** the `s=1` baseline (another **+15.8%–38.5%** over `s=2`, mean **+24.0%**), at the cost of an extra **0.65–0.85** points below `s=2` on each of the three native 128K+ models (`-0.56` on Llama-3-8B-1M, `-1.45` on GLM-4-9B-1M, `-2.21` on Llama-3.1-8B relative to `s=1`).
+
+## Core Concepts
+
+- **Batch-level correction amplification**: Even when each request triggers a correction rarely (13.98% of layer–steps, or 3.19% of KV-head positions), independent distinct requests collide inside a synchronous batch. By `B=32`, the probability that *some* request forces the whole batch to wait jumps to 83.50%–88.97%.
+- **Speculative recall overlap collapse**: Speculative methods try to hide CPU-to-GPU recall behind model compute. In FreeKV, that trick hides 71.50% of recall at `B=1`, but under contention at `B=32` only 3.60% overlaps compute, dumping the remaining 96.40% straight onto the critical path.
+- **Shared retrieval clock (stride `s`)**: A design choice that trades per-request adaptivity for batch-wide alignment. Instead of asking each request *whether* to retrieve, every request refreshes on the same steps (`0, s, 2s, ...`) and reuses its GPU-resident working set together on every intervening step.
+- **Recent set vs. retrieved working set**: Splitting attention into newly generated tokens (always appended and exact) and a periodically refreshed historical working set ensures the model never lags behind its own freshly generated context while amortizing the expensive CPU-bound history fetch.
+
+## The Insight
+
+In synchronous batched serving with CPU offloading, **making a retrieval rule smarter per request can make the batch slower**.
+Because neighboring decoding steps select largely overlapping context tokens (79.11% at lag 1), a simple batch-synchronized clock captures most of the speedup without creating cross-request synchronization stalls.
+This is a clean systems engineering win—a scheduling change that beats adaptive complexity whenever requests are distinct and batch sizes are large.
+
+## A Critical Reading
+
+- **What is strongly supported**: The core systems diagnosis is backed by both a controlled ShadowKV-Adaptive port (with matched replicated vs. distinct batch compositions and exact mask verification in Table 8) and direct CUDA profiling of the full FreeKV system (Table 1). Putting prior reuse schedules onto the same ShadowKV backend cleanly separates scheduling policy from kernel or selector differences.
+- **Scope limits and unexamined conditions**: All evaluations use greedy decoding (`temperature = 0`), a single 80 GB A100 GPU, and relatively short outputs (up to 58 steps in the fidelity test, up to 128 tokens in LongBench v2). Long-form reasoning outputs (thousands of generated tokens) or higher-temperature sampling could shift query similarity faster, testing whether `s=2` or `s=3` still holds its accuracy edge.
+- **Single-process variance and hardware**: Appendix A.2 transparently notes that the matched batch-composition sweep runs one independent process per batch size without confidence intervals. Because CPU-to-GPU transfer speed depends heavily on PCIe/NVLink bandwidth and host memory topology, the exact crossover point where adaptive reuse turns negative may shift on H100, GH200, or multi-GPU setups.
+- **Unanswered design question**: The paper fixes `s` globally across all layers and decoding phases. Whether a *shared* but phase- or layer-dependent fixed schedule (still aligned across the batch so no request stalls another) beats a single constant `s=2` remains open.
+- **Note on source format**: Because the arXiv HTML omitted external figure URLs, exact values from Figures 1, 2, 4, 5, 6, 7, and 8 were read from captions, prose, and companion tables (such as Tables 1, 8, and 10); individual bar heights not tabulated (such as exact batch counts under Figure 4) are not reported here.
+
+## What You Can Use
+
+1. **Always benchmark batched KV systems with distinct requests**: Never trust `B=1` or replicated-prompt batch benchmarks for adaptive offloading or sparse-attention schedules. Replicated batches keep correction rates flat and mask the `1 - (1 - p)^B` collision that wipes out gains in production serving.
+2. **Try a batch-synchronized stride before building complex speculation**: If you serve CPU-offloaded long contexts synchronously, start with a shared fixed refresh every 2 steps (`s=2`). It eliminates both selection and transfer on half the decoding steps with zero cross-request coordination, leaving `s=3` as a simple throughput knob when a ~1–2 point accuracy trade is acceptable.
+3. **Measure recall overlap on the critical path, not just hit rates**: A low per-head correction rate (3–4%) looks comforting in isolation, yet still exposes 96.40% of speculative recall when a synchronous batch grows to `B=32`. Profile batch-any event frequency and overlapped compute directly under realistic request diversity.
+:::
+
+:::zh
+**论文**: [2612.35527](https://arxiv.org/abs/2612.35527) — StrideKV: Accelerating Batched Long-Context Decoding via Periodic Reuse of Retrieved KV Cache
+**作者**: Bin Xiao、Yuanhao Guo、Li Yuan、Yonghong Tian、Weihao Yu（北京大学）
+**分类**: 计算与语言（`cs.CL`）、机器学习（`cs.LG`）、人工智能（`cs.AI`）
+**阅读范围**: 已通读 arXiv 完整 HTML 正文（第 1–6 节、表 1–12、附录 A–D，并从 HTML 属性中核对提取了行内公式数值；配套 PDF 已下载并校验哈希，576 KB）。由于 HTML 资源包未包含外部图片链接，图 1–8 均依据图注、正文引用及对应表格数值阅读，未进行视觉查看。
+
+## 问题
+
+设想你在一张 80 GB 的 A100 显卡上，**同时服务 32 个不同的长文档问答请求**，每个请求都带着 **60K token 的上下文**（61,440 个 token）。
+如果把所有请求的完整键值（KV）缓存都塞进显存，容量很快就会见底。
+所以像 **ShadowKV** 这样的实用方案，会把完整历史留在 CPU 内存里，GPU 上只放一个很小的**工作集**——比如每个请求只留 2,048 个检索出来的历史 token。
+
+显存是省下了，但新的堵点立刻出现了。
+模型每吐出一个新 token，都得先去历史里**检索**该看哪些位置（**选择**），再把缺的数据从 CPU 搬到 GPU（**加载**）。
+作者团队在 60K 上下文、批大小 8、16、32 下对 ShadowKV 做剖析（第 3.1 节、图 2a），发现历史 KV 的选择、加载和缓存维护占掉了**解码关键路径的 68.3%、76.1% 和 77.1%**。
+真正做注意力计算、前馈网络（FFN）和其他开销的时间，只剩 22.9% 到 31.7%。
+哪怕上下文缩短到 15K，检索也已经吞掉了 61.5% 到 75.0% 的解码时间，而注意力本身只占 5.9% 到 9.8%。
+
+一个很自然的改进思路叫**自适应复用**：尽量复用或提前投机准备上一轮的工作集，只有当当前查询变化够大（余弦相似度跌破阈值 0.8）时，才立刻触发一次**修正检索**。
+单请求（`B=1`）时，这招确实好使。
+但在**32 个互不相同的请求**组成的同步批处理里，所有请求必须齐步走——只要有哪怕一个请求在某层某步举手说“我要修正”，整批请求都得原地等着。
+更麻烦的是，不少自适应方案在评测吞吐时会把同一个请求复制 32 份凑成一个 batch，恰好掩盖了真实服务里最致命的错峰碰撞。
+
+这篇论文把真实“不同请求”摊开量了一遍，发现相邻几步检索到的历史 token 其实重合度很高，于是干脆撤掉每请求各自的紧急按钮，换成 **StrideKV**：全批共享一个固定节拍的检索时钟。
+
+## 翻译
+
+你可以把这 32 个并发请求想象成**坐在同一辆大巴里的 32 位读者**，每个人腿上放着一个小文件夹（GPU 上那 2,048 个 token 的工作集），车尾行李厢里装着完整档案柜（CPU 内存里的全量 KV）。
+自适应复用的做法是：哪位读者觉得自己手头这句话变了，就可以随时拉下紧急刹车铃去翻行李厢。
+StrideKV 则拆掉了每个人的刹车铃，改成**全车共享的节拍器**：每隔 `s` 个词，全车 32 个人一起换一次文件夹；中间的步骤，谁也不准停车。
+
+### 1. 为什么自适应复用在大批次里会失灵（第 3.2–3.3 节、表 1、表 8）
+
+假设单个请求在某层某步触发修正的概率是 `p`，在批大小为 `B` 的同步批处理里，*至少有一个*请求触发修正的概率就是 `1 - (1 - p)^B`（公式 1）。
+如果是把同一个请求复制 32 份，大家会在同一步同时举手，整批触发率一直停在 **13.98%**（附录 A.3、表 8）。
+换成 32 个*互不相同*的 QA2 请求（15K 上下文，**ShadowKV-Adaptive**，阈值 0.8），单请求触发率依然是 13.98%（具体到单个 KV 头只有 **3.19%**），但整批触发率却从 **`B=1` 时的 13.98%** 飙升到 **`B=32` 时的 83.50%**。
+
+吞吐曲线直接映出了这场堵车（附录 A.5、表 10）：
+
+- 在 **`B=1`** 时，ShadowKV-Adaptive 比 ShadowKV 快 **+17.31%**（`56.44` 对 `48.11` token/s）。
+- 到 **`B=2`**，不同请求的提速缩到 **+13.02%**；到 **`B=4`** 和 **`B=8`**，只剩 **+8.54%** 和 **+8.52%**。
+- 到了 **`B=16`** 和 **`B=32`**，它反而变慢了：**-2.83%** 和 **-3.14%**（`B=32` 时 `367.97` 对 `379.91` token/s）。
+
+为了确认这不是自己移植版本的问题，作者又在 80 GB A100 上直接用 CUDA trace 剖析了完整的 **FreeKV** 系统（Llama-3-8B-1M、60K 上下文、2,048 检索预算、不同请求，表 1）：
+
+- 尽管只有约 3%–4% 的 KV 头位置触发修正，整批在至少一处发生修正的层步比例却从 **`B=1` 的 15.87%** 涨到 **`B=32` 的 88.97%**。
+- **投机召回与模型计算的重叠率彻底塌方**：从 **`B=1` 的 71.50%** 掉到 **`B=8` 的 40.29%**、**`B=16` 的 13.35%**，到 **`B=32` 只剩 3.60%**——等于 **96.40%** 的召回时间直接裸露在关键路径上。
+- 修正阶段的 KV 重选耗时从 **`1.62 ms/步`** 暴涨到 **`107.71 ms/步`**，总单步延迟从 `22.11` 拉到 `419.28 ms/步`。
+
+### 2. 刚拿过来的文件夹，为什么能顶好几步（第 3.4 节、表 2–3、表 9）
+
+一边是请求之间互相拖后腿，另一边却是单个请求前后两步其实在看差不多的内容。
+作者在 32 个请求、32 层、8 个 KV 头和 50 个锚点步上统计了选中 token 的留存率（表 2）：第 `t` 步选中的位置，到了第 `t+1` 步仍有 **79.11%** 还在集合里。
+就算隔了 4 步，留存率依然有 **71.27%**。
+
+光看重合度不够，作者又直接比了输出预测（表 3，32 个 QA2 请求、1,856 个有效预测位置）：
+
+- **共享前缀检验**：每两步才检索一次（`s=2`），在 **99.41%** 的解码步上给出的 top-1 token 与每步检索完全一致（平均 KL 为 `0.00147` nats，总变差 TV 为 `0.00831`）。
+每三步检索一次（`s=3`），top-1 一致率仍有 **99.25%**（KL `0.00292`，TV `0.01137`）。
+- **自由贪心生成检验（附录 A.4、表 9）**：让每种策略各自喂自己生成的 token，最多跑 58 步。
+32 个请求里有 21 个整条序列一字不差（65.62%），剩下 11 个在第 7 到第 52 步之间首次分叉（中位第 33 步）。
+但在最终 QA2 答题得分上，StrideKV（`s=2`）答对 **22/32**，ShadowKV 答对 **21/32**（31/32 个请求得分相同）。
+
+### 3. StrideKV 的全批共享节拍（第 4 节）
+
+解法本身非常克制。
+StrideKV 把注意力要看的数据分成两组：**检索工作集**（从 CPU 搬到 GPU 的历史条目）和**近期集合**（当前生成过程中不断追加的新 token）。
+每一步里，模型依然正常算当前查询、把新 token 的 KV 追加到近期集合、对两组集合一起做注意力，然后跑完 FFN。
+
+唯一改变的，是*什么时候*去刷新历史工作集：
+
+```text
+步数:      0      1      2      3      4      5      (s = 2)
+-------------------------------------------------------------
+ShadowKV: [R]    [R]    [R]    [R]    [R]    [R]     每步都检索
+StrideKV: [R]    [=]    [R]    [=]    [R]    [=]     全批共享节拍
+           ^      ^      ^
+           |      +-- 全批 B 个请求同时复用 GPU 工作集（跳过选择与加载）
+           +--------- 全批 B 个请求一起按当前查询选择并加载历史 KV
+```
+
+因为**全批所有请求都按同一个步长 `s` 走**，到了复用步，没有任何一个请求会突然发起 CPU 检索。
+跨请求同步停等消失了，投机召回争抢也消失了。
+用一个简单的串行开销模型（公式 4）来看：如果检索占基线解码时间的比例是 `alpha`，每隔 `s` 步检索一次的理想渐近加速比就是 `1 / (1 - alpha + alpha / s)`，正好把第 3.1 节测出的 68%–77% 检索占比对应到了实际提速空间。
+
+### 4. 精度、吞吐与同后端对照（第 5.1–5.4 节）
+
+**128K RULER 与 LongBench v2 精度（表 4–5）：**
+默认步长 `s=2`，开启真实 CPU 卸载（2,048 检索预算，贪心解码，每任务 96 例）：
+
+- 在 **128K RULER** 上，StrideKV（`s=2`）相对 ShadowKV 的平均分变化分别是：Llama-3-8B-1M **+0.29**（`86.05%` 对 `85.76%`）、GLM-4-9B-1M **-0.80**（`85.38%` 对 `86.18%`）、Llama-3.1-8B **-1.44**（`80.50%` 对 `81.94%`）、Qwen2-7B-Instruct（YaRN 4 倍外推）**-0.43**（`62.59%` 对 `63.02%`）。
+四款模型平均下来，只掉了 **0.60 个百分点**。
+- 在三款原生 128K+ 模型上，StrideKV（`s=2`）分别领先 FreeKV **+7.68**、**+6.15** 和 **+6.99** 个百分点（例如 Llama-3-8B-1M 上为 `86.05%` 对 `78.37%`，FreeKV 在 MK2 和 MV 任务上分别跌到 `62.50%` 和 `75.26%`）。
+- 在 **LongBench v2**（Llama-3-8B-1M、297 条未截断样本、最长输出 128 token，表 5）上，StrideKV（`s=2`）得分 **27.27%（81/297）**，比 ShadowKV（`27.61%`，82/297）少对 1 条，比全注意力和 FreeKV（`27.95%`，83/297）少对 2 条。
+
+**多长度批处理吞吐（第 5.2 节、图 4）：**
+在单张 A100 上取每种方法显存能塞下的最大批大小，StrideKV（`s=2`）在 60K、122K、244K 上达到全注意力的 **2.93×–4.05×** 吞吐：Llama-3-8B-1M 为 `627.88`、`326.74`、`162.12` token/s，GLM-4-9B-1M 为 `848.21`、`361.04`、`178.16` token/s。
+在和 ShadowKV 完全相同的批大小下，StrideKV 还能再提速 **34.4%–66.0%**。
+而且和自适应方案相反，它的收益**随批大小单调上升**：在 15K 不同请求扫描中，从 `B=1` 的 **+24.22%** 一路涨到 `B=32` 的 **+49.25%**（表 10）。
+
+**把前人复用策略放到同一后端比（第 5.3 节、表 6、附录 D）：**
+为了把调度策略和底层算子拆开看，作者把 LServe、TokenSelect 和 RefreshKV 全部适配到**同一个 ShadowKV 后端**上（统一选择器、算子和检索预算），在 Llama-3-8B-1M 上测 128K RULER（预算 2,048）和 60K `B=48` 吞吐（预算 1,024）：
+
+- **LServe** 变体：`84.19%` RULER，`67.88` token/s。
+- **TokenSelect** 变体：`84.97%` RULER，`23.98` token/s。
+- **RefreshKV** 变体：`83.91%` RULER，`139.50` token/s。
+- **FreeKV**（完整 CPU 卸载系统）：`78.37%` RULER，`102.98` token/s（`B=48` 时有 **93.0%** 的合格层步触发修正）。
+- **ShadowKV**（`s=1`）：`85.76%` RULER，`378.33` token/s。
+- **StrideKV**（`s=2`）：**`86.05%` RULER**、**`627.88` token/s**——精度最高，吞吐还是前四种复用方案的 **4.5×–26.2×**（是 FreeKV 的 `6.10×`）。
+
+表 6 里一个很有意思的细节是：三种同后端旧策略的 128K 精度只差 `1.06` 个百分点（`83.91%–84.97%`），但 `B=48` 吞吐却差出 **5.82 倍**（`23.98` 对 `139.50` token/s），差距全来自跨请求同步停等和层内头依赖。
+
+**步长消融（第 5.4 节、表 7、图 5、附录 C）：**
+从 `s=1` 改到 `s=2`，六组配置吞吐提升到 **1.34×–1.66×**（在图 8 汇总的两款共有模型上，平均吞吐 **+54.0%**，平均精度仅降 **0.255** 个百分点）。
+进一步拉到 `s=3`，吞吐可达基线的 **1.65×–2.09×**（在 `s=2` 基础上再涨 **15.8%–38.5%**，均值 **+24.0%**），但三款原生 128K+ 模型的精度相对 `s=2` 各再掉 0.65–0.85 个百分点（相对 `s=1` 分别为 Llama-3-8B-1M `-0.56`、GLM-4-9B-1M `-1.45`、Llama-3.1-8B `-2.21`）。
+
+## 核心概念
+
+- **批级修正放大（Batch-level correction amplification）**：单个请求触发修正明明不频繁（13.98% 的层步，单个 KV 头仅 3.19%），但不同请求在同步批处理里错峰碰撞，到了 `B=32`，至少有一个请求拖住全批的概率就飙到了 83.50%–88.97%。
+- **投机召回重叠塌方**：投机方案指望把 CPU 到 GPU 的数据搬运藏在模型计算后面。FreeKV 在 `B=1` 时确实藏住了 71.50%，可到了 `B=32`，只剩 3.60% 能和计算重叠，剩下 96.40% 全砸在关键路径上。
+- **共享检索时钟（步长 `s`）**：一个用“全批对齐”换掉“单请求自适应”的设计选择。不再逐请求判断*要不要*检索，而是全批都在 `0, s, 2s, ...` 这些步刷新，在中间步骤一起复用已经在显存里的工作集。
+- **近期集合与检索工作集分离**：新生成的 token 始终精确追加到近期集合，只有历史长文工作集按固定步长刷新。这样既摊销了最贵的 CPU 历史检索，又不会让模型看不到自己刚写出的上下文。
+
+## 洞见
+
+在带 CPU 卸载的同步批处理推理里，**把单请求的检索规则做得更聪明，反而可能让整批跑得更慢**。
+既然相邻解码步选中的历史 token 重合度很高（隔 1 步仍达 79.11%），用一把全批共享的固定节拍器就能吃掉绝大部分加速红利，还彻底避开跨请求停等。
+这是一个扎实的系统工程改进——在真实多请求、大批次场景里，简单对齐胜过复杂的自适应投机。
+
+## 博导审稿
+
+- **站得住的地方**：核心系统诊断非常扎实，既有控制变量严格的 ShadowKV-Adaptive 对比（区分复制批与不同请求批，并在表 8 逐项核对了掩码一致性），又有对完整 FreeKV 系统的 CUDA trace 实测（表 1）。
+把三种旧的复用策略放到同一个 ShadowKV 后端下比较，也很干净地把“调度策略”与“算子实现”拆开了。
+- **适用边界与待验问题**：所有实验都只测了贪心解码（温度 0）、单张 80 GB A100 和偏短的输出长度（保真度测试最多 58 步，LongBench v2 最多 128 token）。
+如果是动辄吐出几千 token 的长推理任务或更高温度的采样，查询语义漂移可能更快，`s=2` 或 `s=3` 还能不能稳住精度还有待验证。
+- **硬件与单次进程局限**：附录 A.2 坦诚说明了批组合吞吐扫描在每个批大小上只跑了一个独立进程，没有给置信区间。
+此外，CPU 到 GPU 搬运速度高度依赖 PCIe/NVLink 带宽与主机内存拓扑，自适应复用由盈转亏的临界批大小在 H100、GH200 或多卡环境上可能会移动。
+- **尚未回答的设计空间**：论文对所有层和所有解码阶段用了同一个固定步长 `s`。
+如果保持全批同步不卡顿，但允许不同层或不同阶段使用不同的固定节拍，能不能比常数 `s=2` 更好，目前还是开放问题。
+- **来源格式说明**：由于 arXiv HTML 未包含外部图片链接，图 1、2、4、5、6、7、8 均通过图注、正文描述和配套表格数据读取，未在文中补充未出现在表格里的柱高细节（例如图 4 下方每组具体 batch 数值）。
+
+## 启发
+
+1. **评测批处理 KV 系统，务必用互不相同的真实请求**：别再拿 `B=1` 或把同一个 prompt 复制 `B` 份的吞吐结果来评估自适应卸载或稀疏注意力调度。复制批会把触发率锁死在单请求水平，掩盖真实线上 `1 - (1 - p)^B` 的碰撞雪崩。
+2. **先上全批同步的 `s=2`，再考虑复杂的投机流水**：如果你在做同步批处理的 CPU 卸载长文推理，先加一个两步一刷的共享节拍器。不用改模型、不用跨请求协调，就能直接砍掉一半步骤里的检索和搬运；如果业务能接受约 1–2 个点的精度交换，`s=3` 就是一个现成的吞吐旋钮。
+3. **盯住关键路径上的重叠率，而不是只看单头触发率**：3%–4% 的单头修正率听起来很漂亮，但同步批一到 `B=32` 就会把 96.40% 的投机召回打回关键路径。剖析时请直接看“整批任意命中率”和真实计算重叠比例。
+:::
+
+{/* Reading source: https://arxiv.org/abs/2612.35527 (sha256: 768c9966654aff5b8d13b2e29d46c72d9223201cc6c9fbb4932ab427ac7a693f); https://arxiv.org/html/2612.35527 (sha256: 1ed93737fc9ab32b8b65df6f54c736235a339851365f7f293bc1b20c9d959b4d); companion PDF https://arxiv.org/pdf/2612.35527 (sha256: 98e121df9a00bfce1d888ce48088e071bab8eaf6070346159514ee394f4fda7f) */}
