@@ -1,0 +1,278 @@
+---
+title:
+  en: "YODO: Check Where Imagination Errors Differ, Not Where Scores Peak"
+  zh: "错得不一样，才值得复查"
+description:
+  en: "When a learned world model can only afford a few costly checks per decision, checking its own runner-up repeats the leader's imagination error. YODO (You Only Dream Once) imagines every candidate once, checks the leader first, and spends the remaining checks on outside proposals ordered by lowest error correlation with the leader—raising average success by 22.7 points over no checks across ten settings and five world models, and cutting real-world RECON navigation route error from 27.9 to 22.1 cm."
+  zh: "在世界模型规划中，每步能交给模拟器或大模型复查的候选计划寥寥无几。复查模型自己排第二的方案，往往只会重复冠军的想象错误。YODO（You Only Dream Once）让每个候选只想象一次，先复查冠军，再把剩余名额按误差相关性从低到高分给外部提案。在十个仿真场景、五个世界模型上，它比不复查平均提高 22.7 个百分点，并在真实导航数据 RECON 上把路线误差从 27.9 厘米降到 22.1 厘米。"
+date: 2026-12-23T00:08:00+08:00
+paperDate: 2026-12-21
+tags: ["arxiv", "ai", "cs.ai", "world-models", "planning", "robotics", "error-correlation", "test-time-compute"]
+image: "/arxiv-visuals/arxiv-yodo-world-model-error-correlation.png"
+---
+
+:::en
+**Paper**: [2612.35444](https://arxiv.org/abs/2612.35444) — You Only Dream Once: Checking Where Imagination Errors Differ in World-Model Planning
+**Authors**: Bo Yan, Qi Zhang, Ziwen Kan, Zhen Tan, Tianlong Chen, Song Wang (University of Central Florida, Independent Researcher, Stevens Institute of Technology, University of North Carolina at Chapel Hill)
+**Categories**: Artificial Intelligence (`cs.AI`)
+**Reading scope**: Full PDF read via extracted text (43 pages, Sections 1–5, Tables 1, 2, S1, S4, and Appendix Sections D.3 and D.7) plus visual inspection of Figures 1 and 3 from the arXiv HTML package (`fig_teaser.png` and `fig_method.png`). The arXiv HTML version of this paper omitted the main body sections and tables, so all prose, theorems, and table numbers were read from the full downloaded PDF (14.3 MB, SHA-256 verified).
+
+## The Problem
+
+Watch a robot arm running **LeWM** on **OGBench Cube**, trying to pick up a red cube and place it on a green goal (Figure 1).
+Like most world-model planners, the robot imagines the outcome of hundreds of candidate action sequences, picks the one with the highest imagined score—the **leader**—and executes it.
+In imagination, the leader grabs the cube cleanly and lands it on target.
+In the real physics simulator, a tiny error near contact makes the gripper slip and drop the cube.
+
+A natural safeguard is to double-check a candidate with a slower, more accurate **checker**, such as a physics simulator, a digital twin, or a larger world model.
+Because each check is expensive, the planner can afford only **two or three checks per decision**.
+One check must always go to the leader itself, since no alternative can replace the leader unless the checker scores it higher than the leader.
+That leaves only one or two checks to hunt for a better plan.
+
+So where do existing rules spend those leftover checks?
+They check the planner's **runner-up** (top-k by imagined score), run multi-round elimination (**successive halving** or **OCBA**), look where an **ensemble disagrees**, or train a **learned reranker** on the world model's own outputs.
+Every one of those rules asks the same world model where to look.
+In that OGBench Cube decision (Figure 1), LeWM's runner-up is almost the same movement as the leader—it drops the cube in the exact same spot.
+
+Bo Yan and colleagues saw that a check is only worth spending where the checked candidate **errs differently** from the leader.
+Instead of checking the highest-ranked plans or imagining the same candidate twice, they propose **YODO (You Only Dream Once)**: imagine every candidate once, check the leader first, and spend the remaining checks on **outside proposals** (scripts, pretrained policies, or another world model), ordered by how weakly their imagination errors correlate with the leader's.
+
+## The Explanation
+
+Think of the world-model planner as a **hiring manager** who rushes through 300 resumes with a quick skim, picks a favorite (the leader), and can only afford **two in-depth interviews** (checker rollouts).
+Interviewing the #1 candidate confirms whether the favorite actually delivers.
+Using the second interview on the #2 resume—which looks almost identical to #1 and came from the exact same skim—just hits the same blind spot twice.
+YODO saves the second interview for a candidate recommended by a **completely different source**, chosen for having the least correlated mistakes with the manager's skim.
+
+```text
+Standard top-k checking (same world model, shared error):
+  [300 samples] -> World Model -> Leader (checked: DROPS CUBE)
+                               -> Runner-up (checked: DROPS CUBE) -> FAILS
+
+YODO (imagine once, check leader + lowest-correlation outside source):
+  [300 samples] --\
+                   +-> World Model (1 pass) -> Leader        (checked: DROPS CUBE)
+  [Outside plan] -/                         -> Runner-up     (skipped: high kappa)
+                                            -> Outside plan  (checked: ON GOAL) -> SUCCEEDS
+```
+
+### 1. Why shared error kills the value of a check (Section 3.3, Theorem 1)
+
+Suppose the world model rates the leader **0.2 points** above another candidate—that is the **imagined gap**.
+When the checker scores both, the challenger replaces the leader only if the leader's imagination error exceeds the challenger's error by **more than 0.2 points**.
+Let the **error difference** be the leader's error minus the challenger's error.
+Any error the two share—say, misjudging the cube's friction or position by a centimeter in both futures—cancels out completely in that subtraction.
+
+To measure this before test time, the authors define an **error correlation** (`kappa`) for each source on a handful of **development decisions** (only two development starts per task are enough to fix the order, Section 4.4 and Appendix C.2).
+Unlike standard Pearson correlation, `kappa` **keeps the mean errors**: a constant bias shared by both candidates also cancels during comparison, so it properly counts as shared error.
+A value of `1` means identical errors; `0` means unrelated errors; negative values mean opposite errors.
+
+In **Theorem 1** (Section 3.3), the authors prove via Cauchy–Schwarz that for any candidate ranked below the leader, the expected gain from checking it alongside the leader shrinks to **zero as `kappa` approaches `1`** (at a fixed error size).
+In the planner's own search (CEM or MPPI), converged candidates cluster near the leader in action space, so their errors move in lockstep.
+Even a repeated imagination pass starts from the same first prediction and shifts the error only slightly—hence "You Only Dream Once."
+
+### 2. How YODO allocates checks at each decision (Section 3.2, Algorithm 1)
+
+YODO is completely **training-free** and adds four lightweight steps at each planning decision:
+
+1. **Before testing (once per source):** On development decisions already used to tune baselines, check the leader and one representative candidate from each source (the highest-imagined-score proposal from an outside source, or the runner-up from the planner's own search). Compute `kappa` for each source and sort outside sources from **lowest to highest error correlation**.
+2. **Imagine once:** Roll every candidate forward once in the world model with its existing objective (no repeated refinement passes).
+3. **Allocate checks:** Always check the **leader** first. Spend remaining checks on **outside proposals** in the fixed source order (highest imagined score first inside a given source). If budget still remains, sample **randomly** from the planner's own candidates while **skipping exact repeats** of the leader (identical action or tied score up to floating-point precision).
+4. **Check and act:** Run the checker for a short horizon `H` on the selected candidates and execute whichever checked candidate scores highest. Because the leader is always checked, the executed plan is never worse than the leader according to the checker.
+
+### 3. Main results: ten settings and real-world navigation (Section 4.2, Tables 1 & S4)
+
+The paper evaluates YODO across **ten simulated settings** and **five world models** (150 to 480 test starts per setting, 2 or 3 total checks per decision including the leader, Table S1):
+
+- State-based **TD-MPC2** on three groups of eight Meta-World tasks (plus a fourth setting where the 317M TD-MPC2 model itself acts as an imagined checker instead of the simulator)
+- State-based **Newt** (20M) on ManiSkill3 XArm6 pick-cube
+- State-based **graph world model** on Kinetix 2D contact tasks
+- Pixel-based **DINO-WM** on Wall (navigation through a door)
+- Pixel-based **LeWM** on PushT, OGBench Cube, and DeepMind Control Reacher
+
+With equal checks, **YODO finishes first in all ten settings** (Table 1):
+
+- **Average success:** **82.7%**, up **+22.7 points** over planning without checks (**60.0%**), **+14.9 points** over random checking (**67.8%**), and **+5.0 points** over the strongest alternative in each individual setting (**77.6%** mean across per-setting bests).
+- **Per-setting leads** over each setting's best other rule range from **+0.7 points** on Wall (`72.0%` vs. `71.3%` OCBA) to **+10.7 points** on Reacher (`98.7%` vs. `88.0%` random checking).
+- **Outside proposals alone** average only **52.8%**—worse than the planner with no checks (**60.0%**)—proving the gain comes from **combining** the leader with differently erring checks, not from blindly replacing the world model.
+- Checking *every* candidate (`Check all`, 5x to 151x more checks) averages **84.7%**, and YODO actually matches or beats it on Meta-World group 2 (`90.0%` vs. `89.4%`), Wall (`72.0%` vs. `68.0%`), and PushT (`97.3%` vs. `97.3%`), because a short-horizon check can sometimes pick a move that looks good locally but fails later.
+
+On **recorded real-world navigation (RECON, 54 held-out positions, Table S4)**, a small Navigation World Model (NWM) imagines routes, a large NWM checks them (no simulator!), and the diffusion policy **NoMaD** proposes outside routes.
+Without checks, the official planner has **27.9 cm** RMS route error from the human-driven trajectory; NoMaD alone has **28.2 cm**; top-k checking jumps to **32.0 cm** (1 remaining check).
+YODO cuts route error to **22.1 cm** (1 remaining check), about **one-fifth lower** than the official planner.
+When ViNT and GNM are added as extra outside policies, ordering by lowest error correlation beats checking the best-looking source by **1.9 cm**.
+
+### 4. Three sharp findings—and two counterintuitive surprises (Sections 4.3–4.6)
+
+- **The runner-up fails alongside the leader (Section 4.3, Figure 6):** Across PushT, OGBench Cube, and Reacher, the leader fails in **228** test decisions. LeWM's runner-up also fails in **211** of those 228 decisions (`92.5%`), whereas DINO-WM's outside plan succeeds in **73**—nearly four times as often as the runner-up's 17.
+- **Surprise 1 — A script that never succeeds alone still saves the robot (Section 4.3, Figure 7):** On ManiSkill3 XArm6 pick-cube, the sole outside proposal is a trivial **hold-still script** with **0.0%** standalone success. Yet checking it beside Newt's leader lifts success from **54.0% to 67.5% (+13.5 points)**. Its error correlation with the leader is **0.887**, versus **0.998** for Newt's own candidate. On the worst start solved only by YODO, the unchecked leader pushes the cube **35.1 cm** from the goal, while YODO holds it to **1.4 cm**.
+- **Does `kappa` actually predict check gain? (Section 4.4, Figures 9–10):** On logged decision records where every candidate is scored by the checker, the recovered fraction of one check stays flat up to `kappa ≈ 0.6` and then drops toward zero as `kappa` approaches `1`. In TD-MPC2, one check of the MPPI runner-up (`kappa = 0.976`) recovers **17%** of the check-all gain, versus **61%** for the scripted controller (`kappa = 0.674`). When **seven outside sources compete for one check** on Meta-World, ordering by `kappa` recovers **60.8%** of the check-all gain, beating best single development source (**49.0%**), random source (**44.9%**), surrogate knowledge gradient (**37.6%**), best-imagined source (**14.8%**), and the runner-up (**14.4%**). Even at *matched action distance* from the leader (Appendix D.3), outside proposals show lower error correlation (**0.859**) than the planner's own candidates (**0.979**).
+- **Surprise 2 — More checks with a learned checker can slightly hurt (Table S4):** On RECON, giving YODO 1, 2, or 4 remaining checks with the large NWM shifts route error from **22.1 cm → 22.4 cm → 23.2 cm**. The paper notes that comparing more routes lets the *checker's own* errors decide the winner more often.
+- **Ablations and inexact checkers (Sections 4.5–4.6, Table 2):** Adding components one by one raises Meta-World group 1 from `55.1%` (no check) → `62.2%` (+random check) → `63.8%` (+skip repeats) → **`80.5%`** (+outside proposals first). On Kinetix, skipping repeats adds the single largest jump (**+13.1 points**, `60.0% → 73.1%`), and outside proposals add another **+5.0 points** (`78.1%`). Under noisy starting states (`0.5 cm` Gaussian noise per axis on Meta-World), YODO solves **65/80** test starts (vs. 52 ensemble, 53 no check, 43 random). Under image-estimated joint angles on Reacher, YODO solves **137/150** (vs. 127 reranker, 125 no check, 121 random).
+
+## Core Concepts
+
+1. **Error correlation (`kappa`), not Pearson correlation:** For a hiring manager, knowing two reviewers *disagree in spread* is less useful than knowing they share the *same systematic bias*. Because `kappa` keeps the mean errors in its formula, a shared bias properly pushes a source down the checking queue. Without it, a systematically over-optimistic second candidate would look falsely diverse.
+2. **Outside proposal:** Any candidate produced **without the world model's ranking**—a script, a pretrained policy, or a second world model. Even a 0% hold-still script works as a safety check because it interrupts contact failures where doing nothing beats doing the wrong thing. Remove outside sources, and YODO collapses to random checking.
+3. **One-pass imagination + repeat skipping:** Checking exact repeats of the leader guarantees zero gain because the error difference is identically zero. Likewise, imagining the same candidate repeatedly refines around the same error basin. Skipping both frees the budget for genuinely independent checks—adding **+13.1 points** on Kinetix from repeat-skipping alone.
+
+## The Insight
+
+The value of a costly second opinion is governed less by how *good* the alternative looks before checking than by how *differently it errs* from your first choice.
+Under a tight verification budget, pairing a strong planner with a weak but weakly correlated outside source (even a hold-still script) outperforms spending extra checks on the planner's own near-duplicate runners-up.
+
+## A Critical Reading
+
+The central mechanism—shared error cancellation—is clean, well-motivated by Theorem 1, and directly verified on decision records where every candidate is scored.
+Still, a careful reader should weigh four concrete scope limits documented in the paper itself:
+
+1. **Wall-clock cost of heavy outside proposals (Section 4.7, Appendix D.7):** Choosing *which* candidates to check adds no measurable time, and on Meta-World group 1 the three simulator checks add just ~28 ms (`426 ms → 485 ms` per decision). When the outside proposal is *another world model*, however, its runtime dominates: **DINO-WM takes 227.51 s per decision on PushT**, versus **16.37 s** for a larger LeWM search with the same 1,055 world-model calls. YODO still beats a time-matched LeWM search with 9,689 rounds (**146/150 vs. 134/150**), yet the authors rightly note that tight real-time budgets favor cheap scripts or policies.
+2. **Simulator state access in the main table (Section 4.1, Table S1):** Most pixel-task rows restore the true simulator state for the checker, and Wall's noisy-route proposal uses the true state. Section 4.6 tests noisy states (Meta-World), wrong physics twins, and image-estimated joint angles (Reacher), which supports robustness—but full real-world *closed-loop* robot deployment with an imperfect checker remains untested (RECON is offline playback).
+3. **Dependence on having an outside source:** When no outside source is available, YODO reduces to random checking while skipping repeats. Its upside depends on how low `kappa` can actually get for the available sources.
+4. **Source-reading note:** Because the arXiv HTML omitted body text and tables, numbers were extracted from the full PDF. Figures 1 and 3 were inspected visually; other appendix plots (e.g., Figures S1–S8) were referenced only through prose and captions.
+
+## What You Can Use
+
+Return to the opening OGBench Cube robot dropping the cube near contact.
+Whenever your pipeline uses a fast model to generate candidates and a slow, expensive verifier (a simulator, unit-test suite, static analyzer, or larger judge) with room for only **2–3 checks**:
+
+- **Always spend check #1 on the leader**, so any replacement is strictly verified against it.
+- **Stop spending checks #2 and #3 on near-duplicate top-k candidates** from the same generator, and skip exact repeats.
+- **Bring in one cheap, differently generated source**—a simple fallback script (like hold-still), a rule-based heuristic, or a different model family. If you have several outside sources, measure error correlation on a tiny development set before deployment and check lowest-correlation sources first.
+- **Watch checker bias:** If your verifier is itself a learned model rather than a deterministic simulator, more checks can occasionally amplify the verifier's own mistakes (as seen on RECON at 1 → 2 → 4 checks).
+
+No fancy retraining is required—just stop asking the same imagination to audit itself.
+:::
+
+:::zh
+**论文**: [2612.35444](https://arxiv.org/abs/2612.35444) — You Only Dream Once: Checking Where Imagination Errors Differ in World-Model Planning
+**作者**: Bo Yan, Qi Zhang, Ziwen Kan, Zhen Tan, Tianlong Chen, Song Wang（中佛罗里达大学、独立研究者、史蒂文斯理工学院、北卡罗来纳大学教堂山分校）
+**分类**: 人工智能（`cs.AI`）
+**阅读范围**: 已完整阅读 PDF 抽取全文（共 43 页，含正文第 1–5 节、表 1、表 2、表 S1、表 S4 及附录 D.3、D.7），并直接目视检查了 arXiv HTML 中的图 1 与图 3 原图（`fig_teaser.png` 与 `fig_method.png`）。
+由于该论文的 arXiv HTML 版本缺少正文与表格，所有论证、定理和实验数字均以完整下载的 PDF 原文（14.3 MB，已核验 SHA-256）为准。
+
+## 问题
+
+想象一台机械臂正在用世界模型 **LeWM** 做 **OGBench Cube** 任务：抓起红方块，放到绿色目标上（图 1）。
+和常见的世界模型规划一样，机械臂会先在“脑海”里模拟数百条候选动作，挑出想象分数最高的那条——论文称为**冠军（leader）**——然后执行它。
+在想象里，冠军稳稳抓住了方块并送到终点。
+但一进真实物理仿真器，接触瞬间一点点微小的预测误差就让夹爪滑脱，方块直接掉在了半路。
+
+一个自然的补救办法，是用更慢但更准的**复查器（checker）**——比如物理仿真器、数字孪生或更大的世界模型——把候选方案提前跑一小段看看。
+可复查很贵，每做一次决策往往只够查 **2 到 3 个候选**。
+其中 1 个名额必须固定留给冠军自己，因为任何备选方案想上位，都必须在复查器里打赢冠军。
+算下来，真正留给你“找更优解”的名额，通常只剩 1 到 2 个。
+
+已有方法把这宝贵的剩余名额花在哪里？
+有的挑模型想象分排第二的**亚军（top-k）**，有的做多轮淘汰（**successive halving** 或 **OCBA**），有的看**集成模型分歧最大**的候选，还有的用世界模型自己的输出训练一个**重排器（learned reranker）**。
+但它们全都在用同一个世界模型的眼光去挑“该查谁”。
+就在图 1 那次抓取决策里，LeWM 排第二的亚军几乎就是冠军的微调版本——复查结果一模一样，同样把方块掉了。
+
+Bo Yan 等人抓住了一个关键点：一次复查只有在备选方案的误差**和冠军不一样**时，才可能改写决策。
+与其花钱查高分近亲或把同一个方案反复想象，他们提出了 **YODO（You Only Dream Once）**：每个候选只想象一次，先复查冠军，再把剩余名额分给**外部提案**（脚本、预训练策略或另一个世界模型），并按它们与冠军的误差相关性从低到高排队复查。
+
+## 翻译
+
+你可以把世界模型规划器想成一位**赶时间的招聘经理**：他快速扫了 300 份简历，挑出心仪的头号人选（冠军），但预算只够安排 **两场深度面试**（复查）。
+第一场必须面试头号人选，确认他到底能不能干活。
+如果第二场去面试简历几乎一模一样的二号人选，他俩大概率踩在经理同一个盲区里，面试等于白花钱。
+YODO 的做法是：第二场面试留给**完全不同渠道推荐来的候选人**，并且优先选那个“跟经理看走眼规律最不重合”的渠道。
+
+```text
+常规按想象分复查（同一世界模型，误差高度重合）：
+  [300 个采样] -> 世界模型 -> 冠军（复查：方块掉落）
+                           -> 亚军（复查：方块掉落） -> 失败
+
+YODO（只想象一次，查冠军 + 误差相关性最低的外部提案）：
+  [300 个采样] --\
+                  +-> 世界模型（单次） -> 冠军     （复查：方块掉落）
+  [外部提案]   --/                     -> 亚军     （跳过：相关性太高）
+                                       -> 外部提案 （复查：命中目标） -> 成功
+```
+
+### 一、为什么“误差重合”会让复查失效（第 3.3 节，定理 1）
+
+假设世界模型给冠军打的分，比某个备选方案高出 **0.2 分**——这就是**想象差距**。
+复查器同时跑完两者后，备选方案想反超，唯一条件是：冠军的想象误差比备选方案的想象误差**大出 0.2 分以上**。
+把“冠军误差减去备选误差”称为**误差差**，你会立刻发现：两者共有的那部分误差——比如同时把摩擦系数或方块位置估偏了 1 厘米——在相减时会**完全抵消**。
+
+为了在测试前就量出这件事，作者在少量**开发决策**（每个任务仅需 2 个开发起点即可稳定排序，第 4.4 节与附录 C.2）上，为每个提案来源计算一个**误差相关性（kappa）**。
+和常见的皮尔逊相关系数不同，kappa **保留了平均误差**：如果两个候选带着同样的系统性偏差，这个偏差在比较时同样会抵消，因此应当算作共享误差。
+kappa 等于 1 表示误差完全相同，0 表示无关，负数表示方向相反。
+
+作者在**定理 1**（第 3.3 节）里用柯西-施瓦茨不等式证明：对于任何在想象里排在冠军后面的候选方案，复查它带来的期望收益存在一个上界；在固定误差大小的前提下，**只要 kappa 逼近 1，这个上界就趋近于 0**。
+而规划器自己的搜索（CEM 或 MPPI）越收敛，候选动作越扎堆在冠军附近，误差也就越容易同步。
+同样，把同一个候选再拿去“重新想象”一遍，出发点还是第一遍的结果，误差变化微乎其微——这就是为什么论文叫“梦只做一次”。
+
+### 二、YODO 每步怎么做（第 3.2 节，算法 1）
+
+YODO **不需要任何训练**，每次决策只做四件轻量级的动作：
+
+1. **测试前（每个来源测一次）**：在原本就用来调基线的开发决策上，复查冠军以及每个来源的一名代表（外部来源取想象分最高的那条，规划器自身取亚军）。算出每个来源的误差相关性 kappa，把外部来源按**从低到高**排好固定顺序。
+2. **只想象一次**：用世界模型把所有候选方案各前向推演一遍，不做额外的重复修正。
+3. **分配复查名额**：第一名额永远给**冠军**。剩余名额按排好的顺序给**外部提案**（同一来源内先查想象分高的）。如果还有剩余名额，才从规划器自己的候选里**随机抽查**，并且**跳过和冠军完全重复的方案**（动作相同，或想象分在浮点精度内完全相等）。
+4. **复查并执行**：把选中的候选放进复查器跑短时域 H，执行复查分数最高的那个。因为冠军必定在复查集合里，按复查器标准，最终动作绝不会比冠军更差。
+
+### 三、主实验：十个仿真场景与真实导航数据（第 4.2 节，表 1 与表 S4）
+
+论文在 **10 个仿真场景、5 个世界模型**上做了全面对比（每个场景 150 至 480 个测试起点，每步含冠军共查 2 或 3 次，见表 S1）：
+
+- 基于状态的 **TD-MPC2**：3 组共 24 个 Meta-World 任务，外加第 4 个用 317M 大模型替代仿真器做复查的场景
+- 基于状态的 **Newt**（20M）：ManiSkill3 的 XArm6 抓方块任务
+- 基于状态的**图世界模型**：Kinetix 2D 接触物理任务
+- 基于像素的 **DINO-WM**：Wall（穿门导航）
+- 基于像素的 **LeWM**：PushT、OGBench Cube 与 DeepMind Control Reacher
+
+在完全相同的复查预算下，**YODO 在全部 10 个场景中都拿到了第一**（表 1）：
+
+- **平均成功率**：**82.7%**，比不复查（**60.0%**）高出 **22.7 个百分点**，比随机复查（**67.8%**）高 **14.9 个百分点**，比每个场景各自的“最强其他方法”（均值 **77.6%**）高 **5.0 个百分点**。
+- **逐场景领先幅度**：从 Wall 上的 **+0.7 个百分点**（`72.0%` 对比 OCBA 的 `71.3%`），到 Reacher 上的 **+10.7 个百分点**（`98.7%` 对比随机复查的 `88.0%`）。
+- **只用外部提案**的平均成功率只有 **52.8%**，甚至低于不复查的世界模型（**60.0%**）——这证明提升不是靠“换掉世界模型”，而是靠把冠军与误差不同的提案**组合复查**。
+- 如果不计成本地**全查（Check all）**（复查量是 YODO 的 5 到 151 倍），平均成功率是 **84.7%**；而在 Meta-World 第 2 组（`90.0%` vs `89.4%`）、Wall（`72.0%` vs `68.0%`）和 PushT（`97.3%` vs `97.3%`）上，YODO 甚至追平或超过了全查，因为短时域复查有时会选出眼前占优但后半程翻车的动作。
+
+在**真实世界导航录像 RECON**（54 个留出位置，表 S4）上，没有物理仿真器：小号 NWM 负责想象路线，大号 NWM 负责复查，扩散策略 **NoMaD** 提供外部路线。
+官方规划器不复查时，路线均方根误差为 **27.9 厘米**；单独用 NoMaD 是 **28.2 厘米**；按想象分查 top-k 反而恶化到 **32.0 厘米**（剩余 1 次复查）。
+YODO 把误差压到了 **22.1 厘米**，比官方规划器下降约**五分之一**。
+当进一步加入 ViNT 和 GNM 作为额外外部策略时，按误差相关性排序比选“想象里最好看的来源”再低 **1.9 厘米**。
+
+### 四、三个关键证据与两个反直觉发现（第 4.3–4.6 节）
+
+- **亚军跟着冠军一起错（第 4.3 节，图 6）**：在 PushT、OGBench Cube 和 Reacher 上，冠军在 **228** 次测试决策里失败。LeWM 的亚军在这 228 次里也跟着失败了 **211 次**（`92.5%`），而来自另一个世界模型 DINO-WM 的外部方案成功了 **73 次**，接近亚军（17 次）的四倍。
+- **反直觉发现一：单独成功率 0% 的“原地不动”脚本也能救场（第 4.3 节，图 7）**：在 ManiSkill3 的 XArm6 抓方块任务里，唯一的外部提案是一段**什么也不干、保持机械臂静止**的脚本，它独自运行的成功率是 **0.0%**。然而只要让它和 Newt 的冠军一起接受 4 步仿真复查，成功率就从 **54.0% 跃升到 67.5%（+13.5 个百分点）**。原因是它与冠军的误差相关性只有 **0.887**，而 Newt 自己候选的相关性高达 **0.998**。在 YODO 救回来的最极端起点上，不复查的冠军把方块推离目标 **35.1 厘米**，YODO 则稳在 **1.4 厘米**。
+- **kappa 真的能预测复查收益吗？（第 4.4 节，图 9–10）**：在每条候选都被完整打分的决策记录上，单次复查能拿回的全查收益比例，在 kappa 低于约 `0.6` 时基本保持平坦，之后迅速滑向 0。在 TD-MPC2 里，查 MPPI 亚军（`kappa = 0.976`）只能拿回 **17%** 的收益，而查脚本控制器（`kappa = 0.674`）能拿回 **61%**。当 **7 个来源争夺 1 个剩余名额**时，按 kappa 排序拿回 **60.8%**，远超开发集单源最佳（**49.0%**）、随机来源（**44.9%**）、代理模型知识梯度（**37.6%**）、想象分最高来源（**14.8%**）和亚军（**14.4%**）。即便把动作距离控制在同一区间（附录 D.3），外部提案的误差相关性（**0.859**）依然低于规划器自己的候选（**0.979**）。
+- **反直觉发现二：用学习型复查器时，查得更多反而略微变差（表 S4）**：在 RECON 上，给大号 NWM 分配 1、2、4 次剩余复查时，YODO 的路线误差从 **22.1 厘米 → 22.4 厘米 → 23.2 厘米**。作者指出，对比的路线越多，大号 NWM **自身的误差**就越有机会决定胜负。
+- **消融与不精确复查器（第 4.5–4.6 节，表 2）**：在 Meta-World 第 1 组上，逐步叠加组件，成功率从 `55.1%`（不复查）→ `62.2%`（随机复查）→ `63.8%`（跳过重复）→ **`80.5%`**（外部提案优先）。在 Kinetix 上，单单“跳过重复候选”就带来最大一跳（**+13.1 个百分点**，`60.0% → 73.1%`），外部提案再加 **+5.0 个百分点**（`78.1%`）。即便给仿真器加上初始位置噪声（Meta-World 每轴 `0.5 厘米` 高斯噪声），YODO 仍以 **65/80** 领先集成（52）、不复查（53）和随机（43）；在 Reacher 上改用图像估计的关节角启动复查器，YODO 仍以 **137/150** 领先重排器（127）、不复查（125）和随机（121）。
+
+## 核心概念
+
+1. **保留均值误差的相关系数（kappa）**：和只看波动同步性的皮尔逊相关不同，kappa 把平均偏差留在计算里。因为两个候选共同的乐观偏差在比较时会抵消，用 kappa 才会诚实地把“一起估高”的来源排到后面。
+2. **外部提案**：不经过当前世界模型排序而产生的候选动作——可以是脚本、策略，也可以是另一个世界模型。哪怕它本身几乎从不成功，只要在关键时刻“错得跟冠军不一样”，就能成为有效的止损选项。没有外部来源，YODO 就退化为跳过重复项的随机复查。
+3. **单次想象与跳过重复**：重复查一个和冠军完全相同的动作，误差差恒等于零，收益必为零；反复“重做梦”也只是在同一个误差坑里微调。把这两类浪费砍掉，预算才能真正流向独立的信息源——在 Kinetix 上，仅跳过重复就多赢了 **13.1 个百分点**。
+
+## 洞见
+
+有限复查预算的价值，主要不取决于备选方案在检查前“看起来有多强”，而取决于它的错误**和你的首选有多不重合**。
+把一个强规划器和一个弱但误差低相关的外部来源配对，胜过把宝贵的复查名额全花在规划器自己扎堆的高分亚军上。
+
+## 博导审稿
+
+这篇文章的发力点非常干净：共享误差抵消的机制简单透彻，定理 1 与决策记录图 9 彼此咬合，连“0% 静止脚本”和“RECON 多查略差”这两个细节都摆在台面上。
+结合原文，有四点边界值得清醒看待：
+
+1. **重型外部提案的时间开销（第 4.7 节，附录 D.7）**：挑选“查谁”本身几乎不花时间，在 Meta-World 第 1 组上三次仿真复查只多出约 28 毫秒（`426 ms → 485 ms`）。但如果外部提案本身是**另一个世界模型**，它的耗时就成了大头：在 PushT 上，**DINO-WM 规划一次要 227.51 秒**，而同等调用次数（1055 次）的加大版 LeWM 搜索只要 **16.37 秒**。虽然把 LeWM 搜索拉长到同样耗时（9689 轮）依然是 **134/150 输给 YODO 的 146/150**，但作者自己也提醒：在实时性吃紧的场景里，应该优先配廉价的脚本或策略。
+2. **主表像素任务的复查起点（第 4.1 节，表 S1）**：主表多数像素任务直接恢复真实仿真状态来跑复查，Wall 的噪声路线提案也用了真实状态。尽管第 4.6 节补测了噪声状态、错误物理参数和图像估计关节角，但带不精确复查器的**真实机器人闭环部署**尚未验证（RECON 是离线回放）。
+3. **对外部来源的依赖**：如果没有任何外部来源，YODO 会退化为跳过重复的随机抽查；它的上限取决于可用来源能把误差相关性拉到多低。
+4. **阅读限制说明**：因 arXiv HTML 缺正文和表格，本文数据均取自完整 PDF 文本；图 1 与图 3 已目视检查，附录其余配图（如图 S1–S8）仅结合正文与图注理解。
+
+## 启发
+
+回到开头那个在接触瞬间把方块抓掉的机械臂。
+在任何“**快模型出候选 + 慢验证器做少量复查**”的系统里——无论是机器人规划、代码生成配单测，还是多模型评审——只要每步只能查两三个候选：
+
+- **第一个名额永远留给冠军**，确保任何替换都有客观赢面。
+- **别把第二、第三个名额浪费在同源高分近亲上**，并显式跳过重复方案。
+- **接入至少一个廉价的异源提案**（保底脚本、规则启发式或另一家族的模型）。如果外部来源不止一个，先在少量开发样例上算一次误差相关性，按从低到高排队查。
+- **提防验证器自身偏差**：如果验证器本身也是学习出来的模型而不是确定性仿真器，别盲目堆叠复查次数，否则反而容易放大验证器自己的误判（就像 RECON 从 1 次查到 4 次时的变化）。
+
+不需要重新训练模型，只要别再让同一场“想象”自己给自己审稿。
+:::
